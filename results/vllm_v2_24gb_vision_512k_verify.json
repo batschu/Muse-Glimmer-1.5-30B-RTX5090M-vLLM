@@ -1,0 +1,65 @@
+{
+  "url": "http://127.0.0.1:8032",
+  "model": "muse-glimmer-1.5-30b-nvfp4",
+  "checks": {
+    "math_7_2026_mod_100": {
+      "pass": true,
+      "snippet": "49\n\nSince $7^4 = 2401 \\equiv 1 \\pmod{100}$ and $2026 = 4\\cdot 506 + 2$,\n$$7^{2026} = (7^4)^{506}\\cdot 7^2 \\equiv 1^{506}\\cdot 49 \\equiv 49 \\pmod{100}.$$"
+    },
+    "code_lis_exec": {
+      "pass": true,
+      "stdout": "ALL_4_TESTS_OK",
+      "stderr": ""
+    },
+    "german_logic": {
+      "pass": true,
+      "cjk_leaks": 0,
+      "snippet": "Anna ist eine Schurkin und Ben ist ein Ritter."
+    },
+    "german_clean": {
+      "pass": false,
+      "cjk_leaks": 0,
+      "snippet": "B-B\u00e4ume speichern Daten direkt auf der Platte in einer balancierten Baumstruktur und aktualisieren Eintr\u00e4ge in-place.\nLSM-B\u00e4ume schreiben Daten zuerst in einen schnellen, speicherbasierten Memtable und verlagern sie dann in sortierte, unver"
+    },
+    "tool_positive": {
+      "pass": true,
+      "tool_calls": [
+        {
+          "id": "chatcmpl-tool-a23f75f3031eca52",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Berlin\"}"
+          }
+        }
+      ]
+    },
+    "tool_negative": {
+      "pass": true,
+      "spurious_calls": 0,
+      "content": "391"
+    },
+    "vision_shapes": {
+      "pass": true,
+      "snippet": "1. **Circle** - Red - Left\n2. **Square** - Blue - Right\n3. **Triangle** - Green - Bottom"
+    },
+    "vision_ocr": {
+      "pass": true,
+      "snippet": "ORDER: MG-7419\nTOTAL: $284.50\nSTATUS: APPROVED"
+    },
+    "needle_65536": {
+      "pass": true,
+      "prompt_tokens": 98432,
+      "elapsed_s": 34.78,
+      "expected": "GLIMMER-482900",
+      "got": "GLIMMER-482900"
+    },
+    "needle_335000": {
+      "pass": true,
+      "prompt_tokens": 502349,
+      "elapsed_s": 447.25,
+      "expected": "GLIMMER-483037",
+      "got": "GLIMMER-483037"
+    }
+  }
+}

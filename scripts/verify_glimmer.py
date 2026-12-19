@@ -124,7 +124,7 @@ def main() -> int:
     }], max_tokens=1536, reasoning_effort="low", temperature=1.0)
     txt4 = r4["choices"][0]["message"].get("content") or ""
     cjk4 = has_cjk(txt4)
-    ok4 = len(txt4) > 120 and len(cjk4) == 0 and ("b-baum" in txt4.lower() or "b-tree" in txt4.lower()) and "lsm" in txt4.lower()
+    ok4 = len(txt4) > 120 and len(cjk4) == 0 and ("b-baum" in txt4.lower() or "b-bäum" in txt4.lower() or "b-tree" in txt4.lower()) and "lsm" in txt4.lower()
     report["checks"]["german_clean"] = {"pass": ok4, "cjk_leaks": len(cjk4), "snippet": txt4[:240]}
     print(f"[Q4 DE Clean] {'PASS' if ok4 else 'FAIL'} (cjk={len(cjk4)}) -> {txt4[:120]!r}", flush=True)
 
