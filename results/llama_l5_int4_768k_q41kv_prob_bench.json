@@ -1,0 +1,92 @@
+{
+  "url": "http://127.0.0.1:8033",
+  "model": "muse-glimmer-1.5-30b-int4-768k",
+  "workloads": {
+    "prose_t1": {
+      "median_tps": 58.56,
+      "median_cli_tps": 59.49,
+      "runs": [
+        {
+          "prompt_tokens": 179,
+          "completion_tokens": 714,
+          "ttft_s": 0.4606,
+          "gen_s": 11.9845,
+          "total_s": 12.4453,
+          "decode_tps": 59.49,
+          "srv_decode_tps": 58.56,
+          "prefill_tps": 388.6,
+          "srv_prefill_tps": 667.2,
+          "cached_tokens": 0,
+          "spec_metrics": null,
+          "content_len": 3205,
+          "reasoning_len": 108
+        }
+      ]
+    },
+    "reasoning_t1": {
+      "median_tps": 137.44,
+      "median_cli_tps": 137.77,
+      "runs": [
+        {
+          "prompt_tokens": 186,
+          "completion_tokens": 2048,
+          "ttft_s": 0.2269,
+          "gen_s": 14.8579,
+          "total_s": 15.085,
+          "decode_tps": 137.77,
+          "srv_decode_tps": 137.44,
+          "prefill_tps": 819.6,
+          "srv_prefill_tps": 1059.1,
+          "cached_tokens": 0,
+          "spec_metrics": null,
+          "content_len": 0,
+          "reasoning_len": 5435
+        }
+      ]
+    },
+    "code_t1": {
+      "median_tps": 149.57,
+      "median_cli_tps": 150.09,
+      "runs": [
+        {
+          "prompt_tokens": 184,
+          "completion_tokens": 1536,
+          "ttft_s": 0.2432,
+          "gen_s": 10.227,
+          "total_s": 10.4703,
+          "decode_tps": 150.09,
+          "srv_decode_tps": 149.57,
+          "prefill_tps": 756.5,
+          "srv_prefill_tps": 1033.2,
+          "cached_tokens": 0,
+          "spec_metrics": null,
+          "content_len": 6906,
+          "reasoning_len": 153
+        }
+      ]
+    },
+    "code_t0": {
+      "median_tps": 155.6,
+      "median_cli_tps": 156.25,
+      "runs": [
+        {
+          "prompt_tokens": 182,
+          "completion_tokens": 1536,
+          "ttft_s": 0.1836,
+          "gen_s": 9.8237,
+          "total_s": 10.0075,
+          "decode_tps": 156.25,
+          "srv_decode_tps": 155.6,
+          "prefill_tps": 991.5,
+          "srv_prefill_tps": 315.7,
+          "cached_tokens": 145,
+          "spec_metrics": null,
+          "content_len": 7188,
+          "reasoning_len": 138
+        }
+      ]
+    }
+  },
+  "prefill": [],
+  "concurrency": null
+}

@@ -1,0 +1,43 @@
+{
+  "url": "http://127.0.0.1:8033",
+  "model": "muse-glimmer-1.5-30b-int4-768k",
+  "checks": {
+    "math_7_2026_mod_100": {
+      "pass": true,
+      "snippet": "49\n\nProof: $7^2=49$, so $7^4=49^2=2401\\equiv 1\\pmod{100}$. Since $2026=4\\cdot 506+2$,\n$$7^{2026}=(7^4)^{506}\\cdot 7^2 \\equiv 1^{506}\\cdot 49 \\equiv 49 \\pmod{100}.$$"
+    },
+    "code_lis_exec": {
+      "pass": true,
+      "stdout": "ALL_4_TESTS_OK",
+      "stderr": ""
+    },
+    "german_logic": {
+      "pass": true,
+      "cjk_leaks": 0,
+      "snippet": "Anna ist eine Schurkin, Ben ist ein Ritter."
+    },
+    "german_clean": {
+      "pass": true,
+      "cjk_leaks": 0,
+      "snippet": "Ein B-Baum speichert Daten direkt in einer ausbalancierten Baumstruktur auf der Festplatte und aktualisiert Eintr\u00e4ge beim Schreiben *in-place*. Dadurch sind Lesezugriffe sehr schnell, aber Schreibzugriffe verteilen sich zuf\u00e4llig \u00fcber die Pl"
+    },
+    "tool_positive": {
+      "pass": true,
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\":\"Berlin\"}"
+          },
+          "id": "V5wMJOYOtyvLFNbvP30MiJYs6Uoaj5N4"
+        }
+      ]
+    },
+    "tool_negative": {
+      "pass": true,
+      "spurious_calls": 0,
+      "content": "391"
+    }
+  }
+}

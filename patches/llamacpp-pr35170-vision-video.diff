@@ -1,0 +1,100 @@
+diff --git a/tests/test-mtmd-impl.cpp b/tests/test-mtmd-impl.cpp
+index 10b675cc0ac..23fff5b27ae 100644
+--- a/tests/test-mtmd-impl.cpp
++++ b/tests/test-mtmd-impl.cpp
+@@ -630,6 +630,32 @@ static std::string video_sequence_to_str(testing & t, mtmd_helper_video_seq & vi
+     return out;
+ }
+ 
++MAKE_TEST(test_video_frame_indices_muse_glimmer) {
++    // { source frames, fps, sample count, sample position, expected index from torch.linspace(...).long() }
++    const std::vector<std::tuple<int32_t, float, int32_t, int32_t, int32_t>> cases = {
++        {     1, 30.0f,   1,   0,     0 },
++        {   360, 60.0f,  12,   2,    65 },
++        {   456, 24.0f,  38,  18,   221 },
++        {  2000, 25.0f, 160,  80,  1005 },
++        {   706, 24.0f,  58,  19,   234 },
++        {   344, 30.0f,  22,  15,   245 },
++        { 25339, 30.0f, 600, 396, 16750 },
++    };
++
++    for (const auto & [n_frames, fps, n, pos, expected] : cases) {
++        const mtmd_helper_video_stream_info src = { 64, 64, fps, n_frames, -1.0f, 0, 0 };
++        const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, nullptr, src.width, src.height, n_frames, fps);
++        test_video_source video(n_frames);
++        video.configure(cfg, src, 0.0f);
++        const std::string name = std::to_string(n_frames) + " frames";
++        if (t.assert_equal(name + " sample count", (size_t) n, video.frame_indices.size())) {
++            t.assert_equal(name + " first", 0, video.frame_indices.front());
++            t.assert_equal(name + " last", n_frames - 1, video.frame_indices.back());
++            t.assert_equal(name + " sample " + std::to_string(pos), expected, video.frame_indices[pos]);
++        }
++    }
++}
++
+ MAKE_TEST(test_video_sequence_qwen3vl) {
+     mtmd_hparams hparams;
+     hparams.patch_size = 16;
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+index 5d66735a81e..11356c45384 100644
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -682,14 +682,22 @@ void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_
+         target_frames = n;
+         fps_target    = (float) n / duration;
+ 
+-        // same frames as the reference processors:
+-        // MuseGlimmer uses float64 linspace truncation; Qwen3VL/LFM3 round to nearest integer
+-        const double step = n > 1 && src.n_frames > 1 ? (double) (src.n_frames - 1) / (n - 1) : 0.0;
++        const int32_t last = n > 1 && src.n_frames > 1 ? src.n_frames - 1 : 0;
+         frame_indices.resize(n);
+-        for (int32_t i = 0; i < n; i++) {
+-            frame_indices[i] = tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER
+-                             ? (int32_t) (i * step)
+-                             : (int32_t) std::nearbyint(i * step);
++        if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
++            // torch.linspace(...).long() computes each half from the nearest endpoint in float32.
++            const float step = n > 1 ? (float) last / (n - 1) : 0.0f;
++            for (int32_t i = 0; i < n - 1; i++) {
++                frame_indices[i] = i < n / 2 ? (int32_t) (i * step)
++                                             : (int32_t) std::fma(-step, (float) (n - 1 - i), (float) last);
++            }
++            frame_indices.back() = last;
++        } else {
++            // Qwen3VL and LFM3 round to the nearest integer.
++            const double step = n > 1 ? (double) last / (n - 1) : 0.0;
++            for (int32_t i = 0; i < n; i++) {
++                frame_indices[i] = (int32_t) std::nearbyint(i * step);
++            }
+         }
+         src_fps      = src.fps;
+         n_src_frames = src.n_frames;
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index bfce82a8b9a..86192803b71 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -5022,9 +5022,9 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
+         const int32_t max_frames = (preproc && preproc->get_video_max_frames() > 0)
+                                  ? preproc->get_video_max_frames() : 600;
+         int32_t n = (int32_t)((double) src_n_frames * (double) cfg.fps / (double) src_fps);
+-        n = std::min(std::max(2, n), std::min(max_frames, src_n_frames));
++        n = std::min(n, std::min(max_frames, src_n_frames));
+         n = std::max(2, (n / 2) * 2);
+-        cfg.n_frames = n;
++        cfg.n_frames = std::min(n, src_n_frames);
+         // Leave frame_width/height = 0 so ffmpeg emits raw RGB24 and preprocess_video_frame applies exact Lanczos
+         return cfg;
+     }
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 974f2231968..f6c72fec1fc 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -64,7 +64,7 @@ enum mtmd_video_template {
+     MTMD_VIDEO_TEMPLATE_LFM3,         // "<X.X seconds>" before every group of 2 frames
+     MTMD_VIDEO_TEMPLATE_LFM3_OMNI,    // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
+     MTMD_VIDEO_TEMPLATE_QWEN3VL,      // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
+-    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float64 linspace trunc)
++    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float32 linspace trunc)
+ };
+ 
+ // opaque types
