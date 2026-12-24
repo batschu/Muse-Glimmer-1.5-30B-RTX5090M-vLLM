@@ -1,0 +1,12 @@
+{
+  "shapes": {
+    "pass": true,
+    "ms": 2956.1,
+    "ans": "Left: red square; Right: blue circle"
+  },
+  "ocr": {
+    "pass": true,
+    "ms": 620.3,
+    "ans": "ORDER: MG-7419\nTOTAL: $284.50\nSTATUS: APPROVED"
+  }
+}

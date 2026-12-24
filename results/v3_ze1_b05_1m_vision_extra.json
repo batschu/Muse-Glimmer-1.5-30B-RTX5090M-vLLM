@@ -1,0 +1,42 @@
+{
+  "strict_json_schema": {
+    "pass": true,
+    "obj": {
+      "city": "Berlin",
+      "population_millions": 3.7
+    },
+    "ms": 476.2
+  },
+  "needles": [
+    {
+      "target": 500000,
+      "prompt_tokens": 467356,
+      "completion_tokens": 76,
+      "wall_s": 338.3,
+      "pp_tps": 1381.5,
+      "pass": true,
+      "answer": "GLIMMER-V3-500K-9412",
+      "gpu": {
+        "vram_mib": 22120.0,
+        "total_mib": 24463.0,
+        "power_w": 172.56,
+        "temp_c": 70.88
+      }
+    },
+    {
+      "target": 950000,
+      "prompt_tokens": 887769,
+      "completion_tokens": 68,
+      "wall_s": 1091.47,
+      "pp_tps": 813.4,
+      "pass": true,
+      "answer": "GLIMMER-V3-1M-7738",
+      "gpu": {
+        "vram_mib": 21858.0,
+        "total_mib": 24463.0,
+        "power_w": 171.98,
+        "temp_c": 73.09
+      }
+    }
+  ]
+}

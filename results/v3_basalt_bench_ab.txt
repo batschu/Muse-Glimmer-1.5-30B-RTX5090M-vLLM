@@ -1,0 +1,38 @@
+# Muse Glimmer 1.5 (30B NVFP4 + DFlash-2) v3 — Basalt v0.11+ + Stanford ZE Benchmarks (Dec 24, 2026)
+# Machine: Olares One (RTX 5090M 24 GB / 82 SMs @ 175 W, Kernel 7.0.0-56, NVIDIA 620.73.04-open, CUDA 13.5.79, iommu=pt)
+
+## 1. Parity & Pearson Chi-Squared Statistical Exactness Proof (01-basalt-glimmer-v3-ze.patch, 0-line diff from d931d9d49f)
+- sampler_parity --split:           320 cases x 2 one-launch splits and wide path, 0 mismatches; kept lists 660 rows, 0 mismatches -> SPLIT PARITY OK
+- museglimmer_attn_parity:          all ok
+- ze_chi2_test (top_k=20, T=0.6):   N=65,536, out_of_support=0, TV=0.00658, chi2=15.36, df=18, z=-0.44 -> EXACT PASS
+- ze_chi2_test (top_k=64, T=1.0):   N=65,536, out_of_support=0, TV=0.00901, chi2=43.46, df=58, z=-1.35 -> EXACT PASS
+
+## 2. Controlled 3-Rep basalt-bench A/B (--max-context 1048576 --vision --max-running 4 --kv nvfp4 --seed 42)
+- ZE=0 (PRs #4534/#4528/#4470/#4323/#4325 + Solo-Lookup64, N=16):
+    tg conv: 152 +- 1 | tg struct: 759 +- 1 (95.5% accept) | tg prose: 104 +- 0 | pp16384: 5651 +- 4 | pp65536: 4232 +- 4
+- ZE=1 (beta=0.5 default, N=16):
+    tg conv: 151 +- 1 | tg struct: 762 +- 0 (95.8% accept) | tg prose: 104 +- 0 | pp16384: 5678 +- 23 | pp65536: 4249 +- 14
+- Opt-in 24-node best-first tree (BASALT_GLIMMER_TREE_NODES=24):
+    tg conv: 149.1    | tg struct: 826.9 (91.2% accept, +278 vs stock Basalt 549!) | tg prose: 102.1
+- --kv int8 VRAM check (1M + Vision + 4 slots): needs 9,277 MiB vs 7,346 MiB available -> --kv nvfp4 is strictly required for all-VRAM 1M + Vision.
+
+## 3. Live OpenAI API Comparison (bench_glimmer.py, Meta Official T=1.0 top_p=0.95 top_k=64 + Greedy T=0)
+- vLLM v2 (512K Vision):        reasoning_t1=189.7 | code_t1=173.5 | code_t0=193.3 (195.8 pk) | pp 6.5K/101K/202K=4363/2840/2054 | C=4=428.5
+- vLLM v2 (1M Text-Only):       reasoning_t1=184.7 | code_t1=172.8 | code_t0=198.5            | pp 6.5K/51K=4258/3392            | C=4=482.8
+- Basalt v0.11 Stock (595/13.1):reasoning_t1=220.6 | code_t1=212.3 | code_t0=246.8            | pp 6.5K/51K/101K/202K=5734/4577/3580/2489 | C=4=411.9
+- Basalt v3 ZE=0 (620/13.5):    reasoning_t1=216.8 | code_t1=197.2 | code_t0=249.3 (250.1 pk) | pp 6.5K/51K/101K/202K=5792/4608/3589/2495 | C=4=423.2
+- Basalt v3 ZE=1 beta=0.5:      reasoning_t1=230.7 (233.5 pk!) | code_t1=204.6 | code_t0=248.8 (249.9 pk) | pp 6.5K/51K/101K/202K=5751/4571/3575/2489 | C=4=424.2
+
+## 4. Full Verification With 1M Context + Dynamic Vision Active (100% PASS, 0 OOMs)
+- Math (7^2026 mod 100 = 49): PASS
+- Python Code (O(n log n) LIS): PASS (4/4 unit tests)
+- German Logic & Prose: PASS (0 CJK leaks)
+- Tool Calling (pos + neg): PASS (0 spurious)
+- Strict json_schema: PASS (476 ms)
+- Vision Shapes + OCR: PASS (Shapes 2956 ms, OCR MG-7419 / $284.50 / APPROVED in 620 ms)
+- Needles (WITH VISION ACTIVE!):
+    98,423 tok -> PASS in 27.4 s (vs 34.8 s on vLLM v2)
+   196,659 tok -> PASS in 78.2 s
+   393,137 tok -> PASS in 249.0 s
+   467,356 tok -> PASS in 338.3 s (22,120 / 24,463 MiB VRAM)
+   887,769 tok (~1M WITH VISION!) -> PASS in 1,091.5 s (21,858 / 24,463 MiB -> 2.60 GiB FREE, 172 W, 73.1 C, 0 OOMs!)

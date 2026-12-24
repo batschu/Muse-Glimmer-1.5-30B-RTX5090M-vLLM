@@ -1,10 +1,10 @@
 [Unit]
-Description=Set Intel Core Ultra 9 275HX CPU governor to performance (max DDR5 MoE bandwidth: 75.1 -> 81.8 GB/s)
+Description=Set Intel Core Ultra 9 275HX CPU governor to performance
 After=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$f"; done'
+ExecStart=/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$f" 2>/dev/null || true; done; for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo performance > "$f" 2>/dev/null || true; done'
 RemainAfterExit=yes
 
 [Install]

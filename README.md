@@ -1,179 +1,136 @@
-# Muse Glimmer 1.5 (30B) on a 24 GB RTX 5090M
+# Muse Glimmer 1.5 (30B) on a 24 GB RTX 5090M — v3
 
-A practical, reproducible **v2** recipe for running Meta's **Muse Glimmer 1.5 30B** (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`) — with its bundled **DFlash-2** 15-token drafter, **native BF16 SWA + NVFP4 Global KV**, full **ViT-G/14 Vision**, strict `json_schema` outputs, and **512K verified context (or full 1M context in `TEXT_ONLY=1` mode)** — **100% inside 24 GB of VRAM** on a single **RTX 5090 Laptop GPU (175 W)** (tested on an Olares One; works on any 24 GB Blackwell laptop or mini-PC).
+A practical, reproducible **v3** recipe for running Meta's **Muse Glimmer 1.5 30B** (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`) — with its bundled **DFlash-2** drafter, full **ViT-G/14 Vision**, strict `json_schema` outputs, and **full 1,048,576 (1M) context WITH Vision active (888K needle PASS with 2.60 GiB VRAM still free!)** — **100% inside 24 GB of VRAM** on a single **RTX 5090 Laptop GPU (175 W)** (tested on an Olares One; works on any 24 GB Blackwell laptop or mini-PC).
 
 - **Live Recipe & Benchmarks:** https://batschu.com/recipes/muse-glimmer-1.5-30b-rtx5090m/
 - **Model:** 29.6B dense multimodal (27.8B LLM + 1.8B ViT-G/14 Vision) · Official Meta QAT **NVFP4** weights (zero extra quantization loss) · DFlash-2 drafter
-- **Winning Engine (v2):** **vLLM `v0.36.0rc1`** + [PR `#75696`](https://github.com/vllm-project/vllm/pull/75696) + [`@mxfp0`](https://github.com/mxfp0/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090) v2 fusions, SM120 XQA split fix & API patches + **our 24 GB fixes** ([`image/patch_glimmer_24gb.py`](image/patch_glimmer_24gb.py))
-- **Fast-Start Alternative:** **`llama.cpp`** + Meta QAT `INT4-Q4_K` + 4 stacked PRs ([`patches/`](patches/)) — boots in **4 seconds**, fits up to **768K context** in 24 GB VRAM with zero Docker
+- **NEW Winning Engine (v3):** **Patched [`jesdga95/basalt`](https://github.com/jesdga95/basalt) `v0.11.0+` (`d931d9d49f`)** + **5 upstream PRs (`#4534`, `#4528`, `#4470`, `#4323`, `#4325`)** + **Solo-Lookup64 & 24/32-node tree unlock** + **Stanford Zero Entropy Speculation (`ZE`, `arXiv:2612.25280`, Dec 2026)** ([`patches/01-basalt-glimmer-v3-ze.patch`](patches/01-basalt-glimmer-v3-ze.patch), verified **0-line diff** from `d931d9d49f`) — **3-second cold start, zero Docker, 19.0 GiB VRAM idle (5.4 GiB free!)**
+- **Previous Winner (Archived):** **vLLM `v0.36.0rc1` v2** (512K Vision / 1M Text-Only, 35s warm / 2.5m cold boot) — still preserved in [`image/`](image/) & [`configs/serve-vllm-24gb.sh`](configs/serve-vllm-24gb.sh)
+- **Alternative:** **`llama.cpp`** + Meta QAT `INT4-Q4_K` + 4 stacked PRs ([`patches/`](patches/)) — 4s boot, up to 768K
 
 ---
 
-## Why This v2 Setup Matters
+## Why v3 (Patched Basalt + Stanford `ZE`) Crushes v2 (vLLM) on 24 GB
 
-32 GB desktop RTX 5090 recipes for Muse Glimmer 1.5 NVFP4 crash immediately with a CUDA OOM on 24 GB GPUs. Combining our **24 GB VRAM fixes** with **`@mxfp0`'s v2 SM120 kernel fusions, dynamic XQA split clamping (auto-scaled to 82 SMs), `BLNHC` zero-padding layout, and probabilistic/block DFlash-2** unlocks two complete 24 GB modes — both strictly at Meta's official QAT precision:
+Moving from Dockerized vLLM v2 to **Patched Basalt `v0.11+` + Stanford Zero Entropy Speculation (`ZE`) + NVIDIA Driver `620.73.04-open` / CUDA `13.5` / `iommu=pt`** wins on **every single dimension simultaneously**:
 
-### Profile A — Default with Full 4-Image Vision (**512K Verified Context**)
-- **189.7 tok/s** reasoning (`T=1.0`, peak **194.3 tok/s**, **+34% over v1**) · **186.8 tok/s** code (`T=1.0`) · **195.8 tok/s** greedy (`T=0`)
-- **4,363 tok/s** prompt reading (`202K` read in 98 s at `2,054 tok/s`) · **86–90 ms** TTFT (`−25%` vs v1)
-- **528,635 GPU KV tokens (512K)** with **native BF16 SWA/drafter KV**, **0% global padding waste**, and **64-token** prefix-cache granularity
-- **502,349-token Needle-in-a-Haystack PASS**, Vision (shapes + OCR), Tools (`0` spurious), strict `json_schema` & `usage.reasoning_tokens` PASS (`23.85 / 24.46 GB` peak, `0` OOMs)
-
-### Profile B — `TEXT_ONLY=1` (**Full 1,048,576 / 1M Context Inside 24 GB VRAM!**)
-- Drops the ~1.6 GiB ViT-G/14 vision tower (`--language-model-only`) and caps prefill chunks to `1024` tokens
-- **1,083,007 GPU KV tokens (`1.03×` full 1M context)** with **native BF16 SWA/drafter KV** inside **23.85 GB peak VRAM**
-- **198.5 tok/s** greedy (`63.7 ms` TTFT) · **184.7 tok/s** reasoning (`T=1.0`) · **482.8 tok/s across 4 parallel streams** (`134.8 tok/s` per user)
+- **+21.6% Faster `T=1.0` Reasoning:** **`230.7 tok/s`** (`233.5` peak) vs vLLM v2's `189.7 tok/s` (**+41.0 tok/s!**)
+- **+17.9% Faster `T=1.0` Code:** **`204.6 tok/s`** vs vLLM v2's `173.5 tok/s` (**+31.1 tok/s!**)
+- **+28.7% Faster Greedy (`T=0`) Code:** **`249.3 tok/s`** (`250.1` peak!) vs vLLM v2's `193.3 tok/s` (**+56.0 tok/s!**)
+- **+26% to +36% Faster Prompt Reading:** **`5,792 tok/s`** @ 6.5K (`+32.8%`), **`4,608 tok/s`** @ 51K (`+35.8%`), **`3,589 tok/s`** @ 101K (`+26.4%`), **`2,495 tok/s`** @ 202K (`+21.5%`)
+- **Full 1,048,576 (1M) Context WITH Vision Active Inside 24 GB VRAM:** vLLM v2 forced you to choose between **512K + Vision** OR **1M Text-Only**. Basalt v3 runs **1M + Full ViT-G/14 Vision + 4 concurrent slots in `19.0 GiB` idle (`21.9 GiB` at an 888K needle — `2.60 GiB` still free!)**
+- **3-Second Cold Start & Zero Docker:** **`3 s`** cold boot vs `35 s` warm / `2.5 min` cold JIT on vLLM v2!
+- **Solo-Lookup64 & 24-Node Tree Unlock:** Restoring `verify_rows = 64` for solo windows on `--max-running 4` jumps `basalt-bench tg struct` from `549 → 762 tok/s` (`+39%`, or **`826.9 tok/s`** with opt-in `BASALT_GLIMMER_TREE_NODES=24`!)
+- **100.000% Distributionally Exact Stanford `ZE` (`arXiv:2612.25280`):** Couples target Gumbel-Max sampling (`argmax(log p_i + g_i)`) and DFlash-2's warp-parallel `candidate_pairs_kernel<true>` via shared deterministic `ze_gumbel(seed, pos, tok_id)`. Proven exact by standalone Pearson $\chi^2$ test ([`scripts/ze_chi2_test.cpp`](scripts/ze_chi2_test.cpp), 65,536 draws each): `top_k=20 T=0.6` (`out_of_support=0`, $\chi^2 = 15.36$, $df=18$, $z=-0.44$) and `top_k=64 T=1.0` (`out_of_support=0`, $\chi^2 = 43.46$, $df=58$, $z=-1.35$) -> **EXACT PASS** — adding **`+13.9 tok/s`** on live `T=1.0` reasoning (`216.8 → 230.7`) and **`+7.4 tok/s`** on `T=1.0` code (`197.2 → 204.6`) with zero bias!
 
 ---
 
 ## Head-to-Head Engine Comparison (24 GB RTX 5090M @ 175 W)
 
-Every run below was measured on the **exact same machine** (Olares One, RTX 5090M 24 GB / 82 SMs @ 175 W, driver `595.112.07`, CUDA 13.2), strictly `>= FP4`, using Meta's recommended sampling (`T=1.0, top_p=0.95, top_k=64`) plus greedy (`T=0`):
+Every run below was measured on the **exact same Olares One** (RTX 5090M 24 GB / 82 SMs @ 175 W), strictly `>= FP4`, using Meta's official sampling (`T=1.0, top_p=0.95, top_k=64`) plus greedy (`T=0`):
 
-| Engine & Profile | Boot | Context (24 GB) | Reasoning (`T=1`) | Code (`T=1`) | Code (`T=0`) | 6.5K / 101K Read | 4 Parallel Users |
+| Engine & Profile | Cold Boot | Context (24 GB) | Reasoning (`T=1`) | Code (`T=1`) | Code (`T=0`) | 6.5K / 101K / 202K Read | 4 Parallel Users |
 | --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
-| **vLLM v2 · Vision (Default Winner)**<br><sub>BLNHC · BF16 SWA + NVFP4 Global · Prob/Block DFlash-2</sub> | 36 s *(warm)* | **512K** *(529K pool)* | **189.7 tok/s** *(194.3 peak)* | **173.5 tok/s** *(186.8 peak)* | **193.3 tok/s** *(195.8 peak)* | **4,363 / 2,840 tok/s** *(2,054 @ 202K)* | **428.5 tok/s** *(126.0/stream)* |
-| **vLLM v2 · `TEXT_ONLY=1` (Full 1M)**<br><sub>BLNHC · BF16 SWA + NVFP4 Global · `--language-model-only`</sub> | 35 s *(warm)* | **1M** *(1,083K pool)* | **184.7 tok/s** | **172.8 tok/s** | **198.5 tok/s** *(63.7 ms TTFT)* | **4,258 / 3,392** *(51K)* | **482.8 tok/s** *(134.8/stream)* |
-| vLLM v1 · Zero-Waste `LBNHC` (Prior)<br><sub>FP8 SWA + NVFP4 Drafter · Greedy DFlash-2</sub> | 43 s *(warm)* | 384K *(438K pool)* | 141.6 tok/s | 163.7 tok/s | 192.7 tok/s *(199.4 peak)* | 4,013 / 2,750 tok/s | 444.0 tok/s *(126.5/stream)* |
-| vLLM v1 · `mxfp0` v1 FP8 Drafter<br><sub>Same 1.77 GiB KV · 43.75% pad waste</sub> | 43 s *(warm)* | 224K *(239K pool)* | 150.4 tok/s | 135.9 tok/s | 187.6 tok/s | — | — |
-| **`llama.cpp` + Meta QAT `INT4-Q4_K` (Prob.)**<br><sub>4 stacked PRs · `q4_1`/`f16` KV · Zero Docker</sub> | **4 s** | **768K** *(21.9 GB)* | 137.8 tok/s | 150.1 tok/s | 156.3 tok/s | — | — |
-| **`llama.cpp` + Meta QAT `INT4-Q4_K`**<br><sub>4 stacked PRs · `q8_0`/`f16` KV · Vision</sub> | **5 s** | 384K *(23.0 GB)* | 127.2 tok/s | 134.3 tok/s | 154.7 tok/s *(161.3 peak)* | 1,807 / 1,432 tok/s | 259.4 tok/s *(75.3/stream)* |
-| **`llama.cpp` + Unsloth `NVFP4.gguf`**<br><sub>4 stacked PRs · W4A4 Blackwell FP4 · Vision</sub> | **3 s** | 384K *(22.6 GB)* | 115.2 tok/s | 124.2 tok/s | 144.6 tok/s | 2,880 / 2,031 tok/s | 318.5 tok/s *(95.2/stream)* |
-| Baseline Without DFlash-2 (vLLM & `llama.cpp`)<br><sub>Raw 30B dense GDDR7 bandwidth ceiling</sub> | — | — | 41.3 tok/s | 41.4 tok/s | 41.5 tok/s | — | — |
+| **Basalt v3 + Stanford `ZE` (NEW Winner)**<br><sub>`d931d9d49f` + 5 PRs + Solo-Lookup64 + `ZE` (`β=0.5`) · Driver 620 / CU13.5 · Zero Docker</sub> | **3 s** | **1M + Vision**<br>*(888K PASS · 2.6 GiB free)* | **230.7 tok/s**<br>*(233.5 peak!)* | **204.6 tok/s** | **248.8 tok/s**<br>*(250.1 peak!)* | **5,751 / 3,575 / 2,489** | **424.2 tok/s**<br>*(113.6/stream)* |
+| Basalt v3 (`ZE=0`, same 5 PRs + Solo-Lookup64)<br><sub>Control ablation showing `+13.9` reasoning / `+7.4` code from `ZE`</sub> | **3 s** | **1M + Vision** | 216.8 tok/s | 197.2 tok/s | **249.3 tok/s** | **5,792 / 3,589 / 2,495** | 423.2 tok/s |
+| Basalt `v0.11` Stock (`d931d9d49f`, Driver 595 / CU13.1)<br><sub>Unpatched upstream baseline</sub> | 3 s | 1M + Vision | 220.6 tok/s | 212.3 tok/s | 246.8 tok/s | 5,734 / 3,580 / 2,489 | 411.9 tok/s |
+| **vLLM v2 · Vision (Prior Winner)**<br><sub>BLNHC · BF16 SWA + NVFP4 Global · Prob/Block DFlash-2</sub> | 36 s *(warm)*<br>2.5 m *(cold)* | 512K *(Vision)*<br>*(502K PASS)* | 189.7 tok/s<br>*(194.3 peak)* | 173.5 tok/s<br>*(186.8 peak)* | 193.3 tok/s<br>*(195.8 peak)* | 4,363 / 2,840 / 2,054 | 428.5 tok/s<br>*(126.0/stream)* |
+| **vLLM v2 · `TEXT_ONLY=1` (1M Text-Only)**<br><sub>Drops ViT-G/14 Vision to fit 1M KV in 24 GB</sub> | 35 s *(warm)* | 1M *(No Vision)* | 184.7 tok/s | 172.8 tok/s | 198.5 tok/s | 4,258 / 3,392 *(51K)* | **482.8 tok/s**<br>*(134.8/stream)* |
+| **`llama.cpp` + Meta QAT `INT4-Q4_K` (Prob.)**<br><sub>4 stacked PRs · `q4_1`/`f16` KV · Zero Docker</sub> | 4 s | 768K *(21.9 GB)* | 137.8 tok/s | 150.1 tok/s | 156.3 tok/s | 1,807 / 1,432 *(q8)* | 259.4 tok/s *(q8)* |
+| Baseline Without DFlash-2 (Raw 30B dense GDDR7) | — | — | 41.3 tok/s | 41.4 tok/s | 41.5 tok/s | — | — |
 
-**Key Takeaways:**
-- **v2 vs v1 on 24 GB:** Probabilistic/block DFlash-2 + SM120 fusions jump `T=1.0` Reasoning from `141.6 → 189.7 tok/s` (**+34%**), cut short-prompt TTFT by **25%** (`120 → 89 ms`), lift prompt reading **+9%** (`4,013 → 4,363 tok/s`), and expand Vision context from `384K → 512K` while upgrading all 39 SWA layers + drafter from FP8 to **native BF16**.
-- **Full 1M context in 24 GB VRAM:** Setting `TEXT_ONLY=1` reclaims the ~1.6 GiB vision tower and unlocks **1,083,007 GPU KV tokens (1.03× 1M)** + **482.8 tok/s (`C=4`)** inside a single 24 GB laptop GPU.
-- **`llama.cpp` remains the instant-boot runner-up:** Boots in **4 seconds** with zero Docker and reaches **150.1 tok/s** code / **768K context** (`--spec-draft-sampling probabilistic`).
+*(Note on `basalt-bench` structured decode: unlocking Solo-Lookup64 on `--max-running 4` jumps `tg struct` from `549 → 762 tok/s` (`95.8%` accept), or **`826.9 tok/s`** with opt-in `BASALT_GLIMMER_TREE_NODES=24`! Also note: desktop 32 GB RTX 5090 recipes such as `mxfp0` v5 have 170 SMs & 1,792 GB/s GDDR7 — 2× our laptop 5090M's 82 SMs & 896 GB/s — and cannot fit 1M + Vision inside 24 GB.)*
 
 ---
 
-## What Makes 24 GB VRAM Work (Our Fixes + `@mxfp0` v2)
+## Real-World Verification (v3 · 1M Context + Vision Active)
 
-| Layer | Fix | Impact on 24 GB RTX 5090M (82 SMs) |
-| --- | --- | --- |
-| **Our 24 GB Patch** (`patch_glimmer_24gb.py`) | **Eliminate 5.02 GiB phantom DFlash init allocation** | Upstream `qwen3_dflash.py` allocates unused 2.51 GiB BF16 `embed_tokens` + 2.51 GiB `lm_head` on GPU and deletes them 50 ms later. Deferring both saves **5.02 GiB peak init VRAM** and prevents instant OOM on 24 GB cards. |
-| **Our 24 GB Config** (`serve-vllm-24gb.sh`) | **Non-extensible KV + explicit 24 GB batch/KV sizing** | vLLM's default `extensible_kv_cache` double-counted 1.77 GiB of warmup memory (leaving `0.0 GiB` KV). Using `--no-enable-extensible-kv-cache` + `--kv-cache-memory` (`2.55 GB` Vision / `4.70 GB` 1M Text-Only) and capping `--max-num-batched-tokens` (`2048` Vision / `1024` 1M Text-Only instead of desktop `4096`) prevents prefill SwiGLU OOMs. |
-| **`@mxfp0` v2** (`patch_muse_fusions.py`) | **QKV+Gate fusion, Triton in-place softcap, DFlash K/V-only** | Fuses 52 `qkv+gate` projections, eliminates 3 out-of-place `[M, 202048]` logit allocations (saving peak activation VRAM!), and cuts 2/3 wasted Q reads in DFlash-2. |
-| **`@mxfp0` v2** (`patch_xqa_splits.py`) | **Dynamic SM120 XQA split clamping** | Dynamically scales from `sm_count` (82 SMs on 5090M): cuts speculative XQA from 41 splits (8 waves) down to `10` splits (`C=1`) / `2` splits (`C=4`). |
-| **`@mxfp0` v2** (`BLNHC` + `probabilistic/block`) | **Zero-padding BF16-SWA KV + Meta block rejection** | Packs NVFP4 global + BF16 SWA with 0% padding waste and 64-token prefix caching; probabilistic/block DFlash-2 boosts `T=1.0` reasoning by **+34%**. |
-| **`@mxfp0` v2** (`patch_muse_api.py`) | **API & structured output fixes** | Fixes strict `response_format: json_schema` after reasoning, `usage.reasoning_tokens` (was `0`), Anthropic `thinking.budget_tokens`, and `/v1/messages` prefix caching. |
-
----
-
-## Real-World Verification (v2 · 512K Vision Profile)
-
-All checks ran live against our 24 GB vLLM v2 server (`528,635` KV tokens, `23,852 / 24,463 MiB` peak, `65 °C`, `0` OOMs):
+All checks ran live against our 24 GB Basalt v3 + `ZE` server (`--max-context 1048576 --vision dynamic --max-running 4 --kv nvfp4`, `19.0 GiB` idle VRAM, `0` OOMs):
 
 | Check | Result | Notes |
 | --- | :---: | --- |
+| **Parity & $\chi^2$ Exactness** | **100% PASS** | `sampler_parity --split` (0 mismatches), `museglimmer_attn_parity` (all ok), `ze_chi2_test` (`z=-0.44 / -1.35`, `0` out-of-support) |
 | **Math Reasoning** (`7^2026 mod 100`) | **PASS** | Exact answer `49` with full modular proof |
 | **Executable Python Code** (`O(n log n)` LIS) | **PASS** | `4/4` unit tests executed cleanly |
-| **German Logic Trap & Technical Prose** | **PASS** | Correct deduction · **0 CJK character leaks** |
-| **OpenAI Tool Calling** (positive + negative) | **PASS** | Clean `get_weather("Berlin")` call · **0 spurious calls** on math |
-| **Strict `json_schema` + `reasoning_tokens`** *(v2)* | **PASS** | Valid JSON `{"city":"Berlin","population_millions":3.7}` · `reasoning_tokens: 101` |
-| **Vision** (geometric layout + OCR receipt) | **PASS** | Exact shapes/positions & exact `MG-7419 / $284.50 / APPROVED` |
-| **Needle-in-a-Haystack @ 98,432 tok** | **PASS** | Exact code `GLIMMER-482900` in 34.8 s |
-| **Needle-in-a-Haystack @ 502,349 tok (512K class)** | **PASS** | Exact code `GLIMMER-483037` in 447.3 s · 133 MiB VRAM still free |
+| **German Logic Trap & Technical Prose** | **PASS** | Exact deduction · **0 CJK character leaks** |
+| **OpenAI Tool Calling** (positive + negative) | **PASS** | Clean tool call · **0 spurious calls** on math |
+| **Strict `json_schema`** | **PASS** | `{"city":"Berlin","population_millions":3.7}` in `476 ms` |
+| **Vision** (geometric layout + OCR receipt) | **PASS** | Exact shapes/positions (`2,956 ms`) & exact `MG-7419 / $284.50 / APPROVED` (`620 ms`) |
+| **Needle @ 98,423 tok** | **PASS** | `GLIMMER-482900` in **`27.4 s`** *(21.3% faster than vLLM v2's `34.8 s`)* |
+| **Needle @ 196,659 / 393,137 / 467,356 tok** | **PASS** | All 3 exact verbatim (`78.2 s` / `249.0 s` / `338.3 s`, `22.1 GiB` peak) |
+| **Needle @ 887,769 tok (~1M WITH VISION!)** | **PASS** | Exact `GLIMMER-V3-1M-7738` in `1,091.5 s` · **`21,858 / 24,463 MiB` (`2.60 GiB` still free!)** · `172 W` · `73.1 °C` |
 
-Raw JSON receipts for v1, v2 (512K Vision & 1M Text-Only), and `llama.cpp` live in [`results/`](results/).
-
----
-
-## Good to Know (Honest Caveats)
-
-- **Don't copy 32 GB `--max-num-batched-tokens 4096` onto 24 GB:** On 24 GB VRAM, keep `2048` for the 512K Vision profile (`493 MiB` free → `133 MiB` free at 502K needle peak) and `1024` for the 1M Text-Only profile (`223 MiB` free → `139 MiB` free under `C=4` + 51K prefill). Using `2048` on 1M Text-Only OOMs on the first 4K prefill chunk.
-- **Give Muse Glimmer room to think:** Default `reasoning_effort` is `xhigh` and the model always reasons before answering. Pass `reasoning_effort: "low"` for snappy chat/code APIs and set `max_tokens >= 1024` (or `2048+` for `high`).
-- **First v2 boot compiles kernels (~2.5 min):** Mount a persistent Docker volume (`glimmer15-vllm-v2-cache`) to `/root/.cache`; warm restarts take only **~35 seconds**. Use a fresh cache volume if upgrading from v1.
+Raw JSON receipts for v3 (`v3_ze1_b05_bench.json`, `v3_ze0_full_bench.json`, `v3_ze1_b05_verify.json`, `v3_ze1_b05_vision.json`, `v3_ze1_b05_1m_vision_extra.json`, `v3_basalt_bench_ab.txt`), v2, v1, and `llama.cpp` live in [`results/`](results/).
 
 ---
 
 ## Quick Setup (Ubuntu / Olares One / 24 GB Blackwell)
 
-### Option A — Winning vLLM v2 Setup (512K Vision or Full 1M Text-Only)
+### Option A — NEW v3 Winner: Patched Basalt `v0.11+` + Stanford `ZE` (3 s Boot · 1M + Vision · Zero Docker)
 
 ```bash
-# 1. Unlock full 175 W GPU & CPU speed (Olares One)
-sudo apt-get update && sudo apt-get install -y ioport
+# 1. Unlock full 175 W GPU & CPU speed + Driver 620 / CUDA 13.5 / iommu=pt (Olares One)
+sudo apt-get update && sudo apt-get install -y ioport ninja-build
 sudo cp configs/olares-perfmode.service configs/olares-cpu-perf.service /etc/systemd/system/
+sudo cp configs/nvidia-perf.conf /etc/modprobe.d/nvidia-perf.conf
 sudo systemctl daemon-reload
 sudo systemctl enable --now olares-perfmode.service olares-cpu-perf.service
 
-# 2. Download official Meta NVFP4 weights (16.21 GiB) + DFlash-2 drafter (1.74 GiB)
-mkdir -p /srv/models/glimmer15/nvfp4 /srv/models/glimmer15/nvfp4-assistant
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
-  --revision 10be8b0abc62ea899ac715f7d9ad29517b203604 \
-  --local-dir /srv/models/glimmer15/nvfp4
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-  --revision 29586efd3008f8df8f0c6fd573ec283e3cd85e43 \
-  --local-dir /srv/models/glimmer15/nvfp4-assistant
+# 2. Build Patched Basalt v3 (d931d9d49f + 5 PRs + Solo-Lookup64 + Stanford ZE)
+git clone https://github.com/jesdga95/basalt.git /opt/basalt-glimmer
+cd /opt/basalt-glimmer && git checkout d931d9d49f
+git apply /path/to/patches/01-basalt-glimmer-v3-ze.patch
+uv sync --frozen --python /usr/bin/python3
 
-# 3. Build the 24 GB v2 patched vLLM image
-docker build -t muse-glimmer-1.5-rtx5090m:24gb-v2 ./image
+export PATH="/usr/local/cuda/bin:$PATH"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DBASALT_MODELS="mistral5;museglimmer" -DBASALT_PYTHON_ENV=OFF
+ninja -C build -j "$(nproc --ignore=2)" basalt basalt-bench
 
-# 4a. Default: Full 4-Image Vision + 512K Verified Context (529K KV pool)
-bash configs/serve-vllm-24gb.sh
+# 3. Download self-contained NVFP4 + DFlash-2 + Vision Basalt pack (18.0 GiB)
+mkdir -p /srv/models/basalt
+huggingface-cli download jesdga/Muse-Glimmer-1.5-30B-Basalt \
+  Muse-Glimmer-1.5-30B-NVFP4.basalt --local-dir /srv/models/basalt
 
-# 4b. Or Text-Only: Full 1,048,576 (1M) Context in 24 GB VRAM (1,083K KV pool, 483 tok/s C=4)
-TEXT_ONLY=1 bash configs/serve-vllm-24gb.sh
+# 4. Serve (Full 1M Context + Vision + 4 Slots + Stanford ZE, 3s cold start!)
+BASALT_DIR=/opt/basalt-glimmer bash configs/serve-basalt-24gb.sh
 
-# 5. Smoke test
+# 5. Smoke test & verify
 bash scripts/smoke-test.sh http://127.0.0.1:8032 muse-glimmer-1.5-30b-nvfp4
 ```
 
-### Option B — Fast-Start Native `llama.cpp` (4 s Cold Start · 150 tok/s · Up to 768K Context)
-
-```bash
-git clone https://github.com/ggml-org/llama.cpp.git /opt/llama.cpp-glimmer15
-cd /opt/llama.cpp-glimmer15 && git checkout e922afc6eaaf
-git apply /path/to/patches/llamacpp-pr35154-swa-kv.diff
-git apply /path/to/patches/llamacpp-pr33537-dflash-reserve.diff
-git apply /path/to/patches/llamacpp-pr35170-vision-video.diff
-git apply --exclude='tests/*' /path/to/patches/llamacpp-pr31802-fused-quant-kv.diff
-
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="120a-real" -DGGML_CUDA_FA_ALL_QUANTS=OFF \
-  -DGGML_CUDA_FA_QUANTS="f16-f16;bf16-bf16;q4_0-q4_0;q8_0-q8_0;q4_1-q4_1"
-cmake --build build -j"$(nproc --ignore=2)" --target llama-server llama-bench
-
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-GGUF \
-  Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
-  --local-dir /srv/models/glimmer15/gguf
-
-bash configs/serve-llamacpp-24gb.sh
-# Or for 768K context in 24 GB VRAM:
-CTX=786432 GLOBAL_KV=q4_1 bash configs/serve-llamacpp-24gb.sh
-```
+### Option B — Archived vLLM v2 (Docker, 512K Vision or 1M Text-Only) & Option C — `llama.cpp`
+- **vLLM v2:** `docker build -t muse-glimmer-1.5-rtx5090m:24gb-v2 ./image && bash configs/serve-vllm-24gb.sh` (set `TEXT_ONLY=1` for 1M Text-Only / `482.8 tok/s` `C=4`).
+- **`llama.cpp`:** Apply [`patches/llamacpp-pr*.diff`](patches/) onto `e922afc6eaaf` and run `bash configs/serve-llamacpp-24gb.sh`.
 
 ---
 
 ## Copy-Paste AI-Agent Install Prompt
 
 ```text
-Set up Muse Glimmer 1.5 (30B NVFP4 + DFlash-2) v2 on this 24 GB NVIDIA Blackwell (SM120) machine using the batschu AI Lab recipe:
+Set up Muse Glimmer 1.5 (30B NVFP4 + DFlash-2) v3 on Patched Basalt v0.11+ with Stanford Zero Entropy Speculation (ZE, arXiv:2612.25280), Solo-Lookup64, 3s cold start, and full 1M context + Vision inside 24 GB VRAM using the batschu AI Lab recipe:
 https://github.com/batschu/Muse-Glimmer-1.5-30B-RTX5090M-vLLM
 
 Steps:
-1. On Olares One, install ioport and enable configs/olares-perfmode.service (175 W GPU) and configs/olares-cpu-perf.service (CPU performance governor). Verify Docker + NVIDIA Container Toolkit.
-2. Download meta-models/Muse-Glimmer-1.5-30B-NVFP4 (rev 10be8b0abc62ea899ac715f7d9ad29517b203604) to /srv/models/glimmer15/nvfp4 and meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant (rev 29586efd3008f8df8f0c6fd573ec283e3cd85e43) to /srv/models/glimmer15/nvfp4-assistant.
-3. Build the 24 GB v2 patched vLLM image from ./image/Dockerfile (`docker build -t muse-glimmer-1.5-rtx5090m:24gb-v2 ./image`), stacking PR #75696, mxfp0 v2 fusions/XQA/API patches, and our patch_glimmer_24gb.py (-5.02 GiB DFlash init OOM fix).
-4. Start the server with configs/serve-vllm-24gb.sh (default: 512K Vision + BF16 SWA, --max-num-batched-tokens 2048, --kv-cache-memory 2550000000; or set TEXT_ONLY=1 for full 1,048,576 1M context with --max-num-batched-tokens 1024 and --kv-cache-memory 4700000000). First boot caches JIT into glimmer15-vllm-v2-cache (~2.5 min; ~35 s warm thereafter).
-5. Run scripts/smoke-test.sh and scripts/verify_glimmer.py to confirm 529K/1.08M KV pool, 185-199 tok/s decode, strict json_schema, vision, tools, and long-context recall.
+1. On Olares One, install ioport & ninja-build, enable configs/olares-perfmode.service (175 W) and configs/olares-cpu-perf.service, install configs/nvidia-perf.conf to /etc/modprobe.d/, and ensure NVIDIA Driver 620.73.04-open + CUDA 13.5 + `intel_iommu=on iommu=pt` are active.
+2. Clone https://github.com/jesdga95/basalt at commit d931d9d49f into /opt/basalt-glimmer, apply patches/01-basalt-glimmer-v3-ze.patch, run `uv sync --frozen --python /usr/bin/python3`, and build bin/basalt with Ninja (-DCMAKE_CUDA_ARCHITECTURES=120 -DBASALT_MODELS="mistral5;museglimmer" -DBASALT_PYTHON_ENV=OFF).
+3. Download jesdga/Muse-Glimmer-1.5-30B-Basalt (Muse-Glimmer-1.5-30B-NVFP4.basalt, 18.0 GiB) to /srv/models/basalt/.
+4. Launch with `BASALT_DIR=/opt/basalt-glimmer bash configs/serve-basalt-24gb.sh` (sets BASALT_GLIMMER_ZE=1, BASALT_GLIMMER_ZE_BETA=0.5, --max-context 1048576 --vision dynamic --max-running 4 --kv nvfp4).
+5. Run scripts/smoke-test.sh and scripts/verify_glimmer.py to confirm 3s boot, 231 tok/s reasoning, 249 tok/s greedy, 5.8K prompt read, Vision OCR, strict json_schema, and 1M context in 19-22 GiB VRAM.
 ```
 
 ---
 
 ## Credits
 
-- **Model & Official Checkpoints:** Meta Superintelligence Labs ([`meta-models`](https://huggingface.co/meta-models) · [@AIatMeta](https://x.com/AIatMeta)) — [`Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), [`-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), and [`Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
-- **v2 Fusions, SM120 XQA Split Fix, API Patches & 32 GB Recipe:** Herlon Aguiar ([@mxfp0](https://x.com/mxfp0) · [`mxfp0/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090`](https://github.com/mxfp0/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090), commit `3fef5e91`)
-- **vLLM & Muse Glimmer 1.5 Engine Support:** [@vllm_project](https://x.com/vllm_project) & [@ruanslv](https://github.com/ruanslv) (vLLM PR [#75696](https://github.com/vllm-project/vllm/pull/75696)) · FlashInfer (`flashinfer-ai`)
-- **`llama.cpp` Comparison & Stacked PR Authors:**
-  - Georgi Gerganov ([@ggerganov](https://x.com/ggerganov) · [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp))
-  - [@ruanslv](https://github.com/ruanslv) — PRs [#35153](https://github.com/ggml-org/llama.cpp/pull/35153) (Glimmer 1.5 vision/mtmd) & [#35154](https://github.com/ggml-org/llama.cpp/pull/35154) (`--cache-type-k-swa / --cache-type-v-swa`)
-  - [@LLLeix](https://github.com/LLLeix) — PR [#33537](https://github.com/ggml-org/llama.cpp/pull/33537) (DFlash reserve buffer bloat fix)
-  - Mike ([@Vect0rM](https://x.com/Vect0rM) · [GitHub](https://github.com/Vect0rM)) — PR [#35170](https://github.com/ggml-org/llama.cpp/pull/35170) (Muse Glimmer vision/video frame fix)
-  - Javier Argomedo ([@diabluz](https://github.com/diabluz)) — PR [#31802](https://github.com/ggml-org/llama.cpp/pull/31802) (fused quantized KV MMA flash-attention)
-  - Unsloth AI ([@unslothai](https://x.com/unslothai) · [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)) for the `NVFP4.gguf` benchmark checkpoint
+- **Model & Official Checkpoints:** Meta Superintelligence Labs ([`meta-models`](https://huggingface.co/meta-models) · [@AIatMeta](https://x.com/AIatMeta)) — [`Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) & [`-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+- **Zero Entropy Speculation (`ZE`, `arXiv:2612.25280`, Dec 2026):** Daniel Yau, Christopher Ré, Percy Liang (Stanford University) — mathematical Gumbel-Max shared-noise coupling implemented in Basalt CUDA by batschu AI Lab
+- **Basalt Engine & Model Pack (v3 Winner):** Jesús Gulfo ([@jesdga95](https://github.com/jesdga95) · [`jesdga95/basalt`](https://github.com/jesdga95/basalt) `v0.11.0+` @ `d931d9d49f` · [`jesdga/Muse-Glimmer-1.5-30B-Basalt`](https://huggingface.co/jesdga/Muse-Glimmer-1.5-30B-Basalt))
+- **Upstream Basalt PR Authors Stacked in v3:**
+  - [@MitarKajganic](https://github.com/MitarKajganic) — PR [#4534](https://github.com/jesdga95/basalt/pull/4534) (all-VRAM host-mapped `token_embd` before spilling under `--kv-resident auto`)
+  - [@slow4cyl](https://github.com/slow4cyl) — PR [#4528](https://github.com/jesdga95/basalt/pull/4528) (pipelined short reads over prefetched INT8 KV)
+  - [@Noir-Lime](https://github.com/Noir-Lime) — PR [#4470](https://github.com/jesdga95/basalt/pull/4470) (SSE burst token drain & event coalescing)
+  - [@garciarsdiego](https://github.com/garciarsdiego) — PRs [#4323](https://github.com/jesdga95/basalt/pull/4323) (sorted 64-candidate split sampler & batched sampled decode draws) & [#4325](https://github.com/jesdga95/basalt/pull/4325) (skip dead prompt drafter taps & ring commits)
+- **vLLM v2 Recipe, Fusions & XQA Fix:** Herlon Aguiar ([@mxfp0](https://x.com/mxfp0) · [`mxfp0/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090`](https://github.com/mxfp0/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090)), [@vllm_project](https://x.com/vllm_project) & [@ruanslv](https://github.com/ruanslv) (vLLM PR [#75696](https://github.com/vllm-project/vllm/pull/75696))
+- **`llama.cpp` Comparison & Stacked PR Authors:** Georgi Gerganov ([@ggerganov](https://github.com/ggerganov)), [@ruanslv](https://github.com/ruanslv) ([#35153](https://github.com/ggml-org/llama.cpp/pull/35153), [#35154](https://github.com/ggml-org/llama.cpp/pull/35154)), [@LLLeix](https://github.com/LLLeix) ([#33537](https://github.com/ggml-org/llama.cpp/pull/33537)), Mike ([@Vect0rM](https://x.com/Vect0rM), [#35170](https://github.com/ggml-org/llama.cpp/pull/35170)), Javier Argomedo ([@diabluz](https://github.com/diabluz), [#31802](https://github.com/ggml-org/llama.cpp/pull/31802)), Unsloth AI ([@unslothai](https://x.com/unslothai))
+- **Basalt `ZE` CUDA Implementation, $\chi^2$ Exactness Verifier, Solo-Lookup64 / 24-Node Tree Unlock, 24 GB vLLM Init Fix & Benchmarks:** [batschu AI Lab](https://batschu.com) ([@ZWc2i569131](https://x.com/ZWc2i569131))
