@@ -1,0 +1,72 @@
+{
+  "url": "http://127.0.0.1:8032",
+  "model": "muse-glimmer-1.5-30b-nvfp4",
+  "checks": {
+    "math_7_2026_mod_100": {
+      "pass": true,
+      "snippet": "49\n\nSince $7^4 = 2401 \\equiv 1 \\pmod{100}$ and $2026 = 4\\cdot 506 + 2$,\n$$7^{2026} = (7^4)^{506}\\cdot 7^2 \\equiv 1^{506}\\cdot 49 \\equiv 49 \\pmod{100}.$$"
+    },
+    "code_lis_exec": {
+      "pass": true,
+      "stdout": "ALL_4_TESTS_OK",
+      "stderr": ""
+    },
+    "german_logic": {
+      "pass": true,
+      "cjk_leaks": 0,
+      "snippet": "Anna ist eine Schurkin und Ben ist ein Ritter."
+    },
+    "german_clean": {
+      "pass": true,
+      "cjk_leaks": 0,
+      "snippet": "Ein B-Baum speichert Daten in einer balancierten, mehrstufigen Baumstruktur mit festen Knotenseiten und aktualisiert Eintr\u00e4ge in-place auf der Platte. Dadurch sind Punktabfragen und Bereichsscans schnell, aber Schreibvorg\u00e4nge verursachen be"
+    },
+    "tool_positive": {
+      "pass": true,
+      "tool_calls": [
+        {
+          "id": "call_e3773485fb924054860e16f0",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Berlin\"}"
+          }
+        }
+      ]
+    },
+    "tool_negative": {
+      "pass": true,
+      "spurious_calls": 0,
+      "content": "391"
+    },
+    "vision_shapes": {
+      "pass": true,
+      "snippet": "* **Left:** Red circle\n* **Right:** Blue square\n* **Bottom:** Green triangle"
+    },
+    "vision_ocr": {
+      "pass": true,
+      "snippet": "ORDER: MG-7419\nTOTAL: $284.50\nSTATUS: APPROVED"
+    },
+    "needle_65536": {
+      "pass": true,
+      "prompt_tokens": 98423,
+      "elapsed_s": 27.9,
+      "expected": "GLIMMER-482900",
+      "got": "GLIMMER-482900"
+    },
+    "needle_131072": {
+      "pass": true,
+      "prompt_tokens": 196653,
+      "elapsed_s": 79.82,
+      "expected": "GLIMMER-483037",
+      "got": "GLIMMER-483037"
+    },
+    "needle_262144": {
+      "pass": true,
+      "prompt_tokens": 393133,
+      "elapsed_s": 260.75,
+      "expected": "GLIMMER-483174",
+      "got": "GLIMMER-483174"
+    }
+  }
+}

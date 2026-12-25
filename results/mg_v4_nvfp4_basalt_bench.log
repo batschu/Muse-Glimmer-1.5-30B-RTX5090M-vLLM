@@ -1,0 +1,18 @@
+basalt-bench: starting /tmp/basalt-v6/bin/basalt (log: /tmp/basalt-bench-53781/engine.log)
+basalt-bench: loading 16.3 GiB
+basalt-bench: loading weights 16.3 / 16.3 GiB done (1 s)
+basalt-bench: engine ready in 1 s
+  run 1 conv    152.1 tok/s, 1200 tokens
+  run 1 struct  757.7 tok/s, 6154 tokens
+  run 1 prose   102.6 tok/s, 1199 tokens
+  run 1 pp16384 16546 tokens, 5890 t/s engine, 5842 t/s wall
+  run 1 pp65536 65698 tokens, 4370 t/s engine, 4362 t/s wall
+basalt-bench  build 8c99033371  power limit 175 W
+
+| test      |  t/s | accept % | draft len |
+| --------- | ---: | -------: | --------: |
+| pp16384   | 5890 |        - |         - |
+| pp65536   | 4370 |        - |         - |
+| tg conv   |  152 |     21.4 |     14.82 |
+| tg struct |  758 |     95.3 |     26.32 |
+| tg prose  |  103 |     12.3 |     14.91 |
