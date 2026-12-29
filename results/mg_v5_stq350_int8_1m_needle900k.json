@@ -1,0 +1,9 @@
+{
+  "pass": true,
+  "prompt_tokens": 852180,
+  "elapsed_s": 1053.25,
+  "prefill_tps": 809.1,
+  "peak_vram_mib": 22040,
+  "free_vram_mib": 2423,
+  "reply": "GLIMMER-V5-STQ-1M-9421"
+}

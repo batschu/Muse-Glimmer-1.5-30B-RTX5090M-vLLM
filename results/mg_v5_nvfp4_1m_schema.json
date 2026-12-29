@@ -1,0 +1,20 @@
+{
+  "pass": true,
+  "runs_ms": [
+    697.7,
+    699.4,
+    765.6
+  ],
+  "median_ms": 699.4,
+  "sample": {
+    "gpu": "RTX 5090M",
+    "vram_gb": 24,
+    "quant": "nvfp4",
+    "lossless": true,
+    "features": [
+      "Muse Glimmer 1.5",
+      "lossless speculative decoding",
+      "run 3"
+    ]
+  }
+}

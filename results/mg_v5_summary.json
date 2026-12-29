@@ -1,0 +1,76 @@
+{
+  "v5_stq350_int8_1m": {
+    "http_s": 0.61,
+    "ready_s": 3.72,
+    "idle_vram_mib": 15878,
+    "schema": {
+      "pass": true,
+      "runs_ms": [
+        965.6,
+        1020.9,
+        932.7
+      ],
+      "median_ms": 965.6,
+      "sample": {
+        "gpu": "RTX 5090M",
+        "vram_gb": 24,
+        "quant": "nvfp4",
+        "lossless": true,
+        "features": [
+          "Muse Glimmer 1.5",
+          "lossless speculative decoding",
+          "run 3"
+        ]
+      }
+    },
+    "needle_900k": {
+      "pass": true,
+      "prompt_tokens": 852180,
+      "elapsed_s": 1053.25,
+      "prefill_tps": 809.1,
+      "peak_vram_mib": 22040,
+      "free_vram_mib": 2423,
+      "reply": "GLIMMER-V5-STQ-1M-9421"
+    }
+  },
+  "stock_stq350_int8_1m": {
+    "http_s": 0.6,
+    "ready_s": 3.65,
+    "idle_vram_mib": 15860
+  },
+  "v5_nvfp4_1m": {
+    "http_s": 0.6,
+    "ready_s": 3.83,
+    "idle_vram_mib": 18638,
+    "schema": {
+      "pass": true,
+      "runs_ms": [
+        697.7,
+        699.4,
+        765.6
+      ],
+      "median_ms": 699.4,
+      "sample": {
+        "gpu": "RTX 5090M",
+        "vram_gb": 24,
+        "quant": "nvfp4",
+        "lossless": true,
+        "features": [
+          "Muse Glimmer 1.5",
+          "lossless speculative decoding",
+          "run 3"
+        ]
+      }
+    }
+  },
+  "v5_nvfp4_int8_512k": {
+    "http_s": 0.6,
+    "ready_s": 3.64,
+    "idle_vram_mib": 18594
+  },
+  "stock_nvfp4_1m": {
+    "http_s": 0.6,
+    "ready_s": 3.94,
+    "idle_vram_mib": 18586
+  }
+}

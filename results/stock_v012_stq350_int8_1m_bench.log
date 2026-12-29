@@ -1,0 +1,22 @@
+basalt-bench: starting /home/olares/glimmer-v5/bin-stock/basalt (log: /tmp/basalt-bench-153461/engine.log)
+basalt-bench: loading 13.7 GiB
+basalt-bench: loading weights 13.7 / 13.7 GiB done (2 s)
+basalt-bench: engine ready in 2 s
+  run 1 conv    142.6 tok/s, 1026 tokens
+  run 1 struct  705.7 tok/s, 6156 tokens
+  run 1 prose   100.9 tok/s, 1119 tokens
+  run 1 pp4096 4258 tokens, 3028 t/s engine, 2987 t/s wall
+  run 1 pp16384 16546 tokens, 3123 t/s engine, 3111 t/s wall
+  run 1 pp65536 65698 tokens, 2719 t/s engine, 2716 t/s wall
+  run 1 pp131072 131234 tokens, 2266 t/s engine, 2265 t/s wall
+basalt-bench  build d5f512f9fc  power limit 175 W
+
+| test      |  t/s | accept % | draft len |
+| --------- | ---: | -------: | --------: |
+| pp4096    | 3028 |        - |         - |
+| pp16384   | 3123 |        - |         - |
+| pp65536   | 2719 |        - |         - |
+| pp131072  | 2266 |        - |         - |
+| tg conv   |  143 |     21.3 |     14.86 |
+| tg struct |  706 |     96.1 |     24.91 |
+| tg prose  |  101 |     13.2 |     14.96 |

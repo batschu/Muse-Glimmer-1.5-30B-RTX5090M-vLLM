@@ -1,0 +1,1154 @@
+diff --git a/include/basalt/kernels/dense_ops.hpp b/include/basalt/kernels/dense_ops.hpp
+index 364c6f3..673934c 100644
+--- a/include/basalt/kernels/dense_ops.hpp
++++ b/include/basalt/kernels/dense_ops.hpp
+@@ -146,6 +146,10 @@ struct CandidateDraw {
+     int64_t pos0 = 0;
+     int32_t* q_ids = nullptr;
+     float* q_p = nullptr;
++    uint8_t ze_gumbel = 0;
++    int32_t top_k = 0;
++    float top_p = 1.0f;
++    float min_p = 0.0f;
+ };
+ /// A selector's shortlisted codebooks: pred and succ hold the listed tokens' rows only, token id's at row col_of[id]; a token
+ /// not listed (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
+@@ -191,9 +195,21 @@ struct DraftTree {
+ /// `pairs` (device, candidate_path_pair_floats(max_depth, top), or null): scratch for every candidate pair's selector
+ /// dot, all computed at once; the tree is then built from them in a few microseconds instead of one block computing
+ /// each node's dots as it expands it. The same tree either way, bit for bit.
++/// Stanford Zero Entropy Speculation (arXiv:2612.25280) conditioning for candidate_tree().
++/// When `ze_dev` is non-null, candidate_pairs_kernel reads *ze_dev from device memory (CUDA Graph safe).
++struct ZeTreeParams {
++    uint64_t seed = 0;
++    uint64_t pos = 0;
++    float temperature = 0.0f;
++    float beta = 1.0f;
++    float top_p = 1.0f;
++    float min_p = 0.0f;
++    int32_t top_k = 0;
++};
+ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
+-                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
++                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
++                    ZeTreeParams ze = {}, const ZeTreeParams* ze_dev = nullptr);
+ 
+ /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
+ /// in a single kernel launch.
+diff --git a/include/basalt/kernels/sampler.hpp b/include/basalt/kernels/sampler.hpp
+index 0b46696..71f77f3 100644
+--- a/include/basalt/kernels/sampler.hpp
++++ b/include/basalt/kernels/sampler.hpp
+@@ -70,6 +70,8 @@ struct SamplerParams {
+     // and `row_offsets` as before. Give both or neither; every other field is shared by the rows.
+     const uint64_t* row_seeds = nullptr;
+     const uint64_t* row_counters = nullptr;
++    uint8_t ze_gumbel = 0;                   // 1: exact Gumbel-Max sampling via ze_gumbel(seed, ze_pos + row_offset, id)
++    uint64_t ze_pos = 0;                     // base sequence position for ZE Gumbel-Max
+     bool greedy = false;
+     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
+     const uint32_t* allow_mask = nullptr;   // optional device bitmask [(n_vocab + 31) / 32]: bit (v & 31) of word (v >> 5) == 0 bans (-inf)
+diff --git a/src/kernels/cuda/dense_ops_candidates.cuh b/src/kernels/cuda/dense_ops_candidates.cuh
+index 8a68b02..c071be6 100644
+--- a/src/kernels/cuda/dense_ops_candidates.cuh
++++ b/src/kernels/cuda/dense_ops_candidates.cuh
+@@ -85,21 +85,39 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
+     int pick = best;
+     if (draw.temperature > 0.0f && finite_best) {
+         const float inv_t = 1.0f / draw.temperature;
+-        float zt = 0.0f;
+-        for (int k = 0; k < top; ++k) {
+-            if (score[k] > -INFINITY)
+-                zt += (score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t);
+-        }
+-        const float u = philox_uniform(draw.seed, (uint64_t) (draw.pos0 + p), kPhiloxDraft) * zt;
+-        float cum = 0.0f;
+-        bool found = false;
+-        for (int k = 0; k < top; ++k) {
+-            const float e = score[k] > -INFINITY
+-                                ? ((score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t))
+-                                : 0.0f;
+-            if (draw.q_p) draw.q_p[(size_t) p * top + k] = e / zt;
+-            cum += e;
+-            if (!found && e > 0.0f && u < cum) { pick = k; found = true; }
++        if (draw.ze_gumbel) {
++            const float min_th = draw.min_p > 0.0f ? (best_s + logf(draw.min_p)) : -INFINITY;
++            const int lim = (draw.top_k > 0 && draw.top_k < top) ? draw.top_k : top;
++            const uint64_t rpos = (uint64_t) (draw.pos0 + p);
++            double best_sc = -INFINITY;
++            pick = best;
++            for (int k = 0; k < lim; ++k) {
++                const int32_t cid = __float_as_int(row[2 + 2 * k]);
++                if (cid >= 0 && score[k] > -INFINITY && score[k] >= min_th) {
++                    const double sc = (double) ((score[k] - best_s) * inv_t) + ze_gumbel(draw.seed, rpos, cid);
++                    if (sc > best_sc) { best_sc = sc; pick = k; }
++                }
++            }
++            if (draw.q_p) {
++                for (int k = 0; k < top; ++k) draw.q_p[(size_t) p * top + k] = k == pick ? 1.0f : 0.0f;
++            }
++        } else {
++            float zt = 0.0f;
++            for (int k = 0; k < top; ++k) {
++                if (score[k] > -INFINITY)
++                    zt += (score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t);
++            }
++            const float u = philox_uniform(draw.seed, (uint64_t) (draw.pos0 + p), kPhiloxDraft) * zt;
++            float cum = 0.0f;
++            bool found = false;
++            for (int k = 0; k < top; ++k) {
++                const float e = score[k] > -INFINITY
++                                    ? ((score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t))
++                                    : 0.0f;
++                if (draw.q_p) draw.q_p[(size_t) p * top + k] = e / zt;
++                cum += e;
++                if (!found && e > 0.0f && u < cum) { pick = k; found = true; }
++            }
+         }
+     } else if (draw.q_p) {
+         for (int k = 0; k < top; ++k) draw.q_p[(size_t) p * top + k] = k == best ? 1.0f : 0.0f;
+@@ -161,7 +179,8 @@ template <bool Tree>
+ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
+                                        const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
+                                        const int32_t* __restrict__ anchor, float* __restrict__ pairs, SelectorRows sel,
+-                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
++                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale,
++                                       ZeTreeParams ze_val = {}, const ZeTreeParams* __restrict__ ze_dev = nullptr) {
+     pdl_wait();
+     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+     if (p == 0 && kp > 0) return;
+@@ -206,10 +225,75 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
+         float z = 0.0f;
+         for (int k = 0; k < top; ++k) z += __shfl_sync(0xffffffffu, k < 32 ? t[0] : t[1], k & 31);   // in candidate order
+         const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
++        const ZeTreeParams ze = ze_dev != nullptr ? *ze_dev : ze_val;
++        if (ze.temperature > 0.0f && isfinite(m) && z > 0.0f) {
++            const int k_cap = (ze.top_k > 0 && ze.top_k < top) ? ze.top_k : top;
++            float raw[2], rm = -INFINITY;
+ #pragma unroll
+-        for (int j = 0; j < 2; ++j) {
+-            const int k = lane + 32 * j;
+-            if (k < top) out[k] = isfinite(e[j]) ? e[j] - lse : -INFINITY;
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                raw[j] = -INFINITY;
++                if (k < k_cap) {
++                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
++                    if (cand >= 0) {
++                        const float v = prev >= 0 ? dots[k] : 0.0f;
++                        const float r0 = row[3 + 2 * k] + v;
++                        if (isfinite(r0)) raw[j] = r0;
++                    }
++                }
++                if (raw[j] > rm) rm = raw[j];
++            }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, o));
++            const float min_raw = ze.min_p > 0.0f ? (rm + logf(ze.min_p)) : -INFINITY;
++            const float inv_t = 1.0f / ze.temperature;
++            float lp[2], lm = -INFINITY;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                lp[j] = (k < k_cap && isfinite(raw[j]) && raw[j] >= min_raw) ? (raw[j] * inv_t) : -INFINITY;
++                if (lp[j] > lm) lm = lp[j];
++            }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, o));
++            float qz = 0.0f, qe[2];
++#pragma unroll
++            for (int j = 0; j < 2; ++j) qe[j] = isfinite(lp[j]) ? expf(lp[j] - lm) : 0.0f;
++            for (int k = 0; k < top; ++k) qz += __shfl_sync(0xffffffffu, k < 32 ? qe[0] : qe[1], k & 31);
++            const float qlse = qz > 0.0f ? lm + logf(qz) : 0.0f;
++            float zs[2], zm = -INFINITY;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                zs[j] = -INFINITY;
++                if (k < k_cap && isfinite(lp[j])) {
++                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
++                    if (cand >= 0) {
++                        const double g = ze_gumbel(ze.seed, ze.pos + (uint64_t) p, cand);
++                        zs[j] = ze.beta * ((lp[j] - qlse) + (float) g);
++                    }
++                }
++                if (zs[j] > zm) zm = zs[j];
++            }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) zm = fmaxf(zm, __shfl_xor_sync(0xffffffffu, zm, o));
++            float zt[2];
++#pragma unroll
++            for (int j = 0; j < 2; ++j) zt[j] = isfinite(zm) && isfinite(zs[j]) ? expf(zs[j] - zm) : 0.0f;
++            float zz = 0.0f;
++            for (int k = 0; k < top; ++k) zz += __shfl_sync(0xffffffffu, k < 32 ? zt[0] : zt[1], k & 31);
++            const float zlse = (isfinite(zm) && zz > 0.0f) ? zm + logf(zz) : 0.0f;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                if (k < top) out[k] = isfinite(zs[j]) ? zs[j] - zlse : -INFINITY;
++            }
++        } else {
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                if (k < top) out[k] = isfinite(e[j]) ? e[j] - lse : -INFINITY;
++            }
+         }
+     }
+ }
+diff --git a/src/kernels/cuda/dense_ops_candidates_entry.cuh b/src/kernels/cuda/dense_ops_candidates_entry.cuh
+index 48563c3..d464795 100644
+--- a/src/kernels/cuda/dense_ops_candidates_entry.cuh
++++ b/src/kernels/cuda/dense_ops_candidates_entry.cuh
+@@ -30,7 +30,8 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
+     const cudaStream_t st = (cudaStream_t) stream;
+     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
+         launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
+-                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale);
++                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale, ZeTreeParams{},
++                   (const ZeTreeParams*) nullptr);
+         if (draw_dev != nullptr)
+             launch_pdl(candidate_walk_dev_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n,
+                        (const float*) pairs, ids, conf, draw_dev, u_scale, c_scale);
+@@ -319,7 +320,7 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
+ 
+ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
+-                    const float* u_scale, const float* c_scale, float* pairs) {
++                    const float* u_scale, const float* c_scale, float* pairs, ZeTreeParams ze, const ZeTreeParams* ze_dev) {
+     if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
+         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
+         std::exit(1);
+@@ -327,7 +328,7 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
+     const cudaStream_t st = (cudaStream_t) stream;
+     if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
+         launch_pdl(candidate_pairs_kernel<true>, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
+-                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale);
++                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale, ze, ze_dev);
+         launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, max_depth,
+                    n_nodes, out, (const float*) pairs);
+     } else {
+diff --git a/src/kernels/cuda/philox.cuh b/src/kernels/cuda/philox.cuh
+index 9acf18e..cafc9cd 100644
+--- a/src/kernels/cuda/philox.cuh
++++ b/src/kernels/cuda/philox.cuh
+@@ -41,4 +41,16 @@ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter,
+     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+ }
+ 
++// Exact deterministic Gumbel(0, 1) noise for Stanford Zero Entropy Speculation (arXiv:2612.25280).
++// Shared bit-for-bit between target samplers and DFlash-2 drafters.
++__device__ __forceinline__ double ze_gumbel(uint64_t seed, uint64_t pos, int32_t tok_id) {
++    uint64_t x = seed ^ (pos * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t) (uint32_t) tok_id * 0xbf58476d1ce4e5b9ULL);
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    x = x ^ (x >> 31);
++    const double u = ((double) (x >> 11) + 0.5) * 0x1.0p-53;
++    return -::log(-::log(u));
++}
++
+ }  // namespace basalt::kernels
+diff --git a/src/kernels/cuda/sampler_compact.cuh b/src/kernels/cuda/sampler_compact.cuh
+index 60c15c7..9100138 100644
+--- a/src/kernels/cuda/sampler_compact.cuh
++++ b/src/kernels/cuda/sampler_compact.cuh
+@@ -238,7 +238,7 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
+         // preserve it. Compute each term once, with one writer per location.
+         // The ordered sums and rounded quotients match sampled_tail_warp.
+         __shared__ double plain[64], scaled[64], prefix[64], total;
+-        __shared__ int keep, result;
++        __shared__ int ids[64], keep, result;
+         __shared__ float mx;
+         const float inv = 1.f / p.temperature;
+         const float value = i < p.top_k ? wide_value((unsigned) (item >> 32)) : 0.f;
+@@ -280,20 +280,39 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
+             }
+         }
+         __syncthreads();
+-        if (i < keep) scaled[i] = scaled[i] / prefix[keep - 1];
++        if (i < keep) {
++            scaled[i] = scaled[i] / prefix[keep - 1];
++            ids[i] = (int) item;
++        }
+         __syncthreads();
+         if (i == 0) {
+-            const double u = (double) philox_uniform(row_seed(p, t), row_counter(p, t));
+-            double v = 0.;
+             result = max(0, keep - 1);
++            if (p.ze_gumbel && keep > 0) {
++                const uint64_t rpos = p.ze_pos + (uint64_t) t;
++                const uint64_t rseed = row_seed(p, t);
++                double best_s = -INFINITY;
++                for (int j = 0; j < keep; ++j) {
++                    if (scaled[j] > 0.) {
++                        const double sc = ::log(scaled[j]) + ze_gumbel(rseed, rpos, ids[j]);
++                        if (sc > best_s) { best_s = sc; result = j; }
++                    }
++                }
++            } else {
++                const double u = (double) philox_uniform(row_seed(p, t), row_counter(p, t));
++                double v = 0.;
+ #pragma unroll 8
+-            for (int j = 0; j < keep; ++j) {
+-                v += scaled[j];
+-                if (u < v) { result = j; break; }
++                for (int j = 0; j < keep; ++j) {
++                    v += scaled[j];
++                    if (u < v) { result = j; break; }
++                }
++            }
++            if (t < p.n_drawn && keep > 0 && p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr && p.q_n > 0) {
++                out[t] = drawn_pick(ids, [&](int j) { return scaled[j]; }, keep, p, t, ids[result]);
++            } else {
++                out[t] = ids[result];
+             }
+         }
+         __syncthreads();
+-        if (i == result) out[t] = (int) item;
+     } else {
+         // n <= kWideChunks makes C=1. Retain the original double-precision
+         // tree, including all 32 warp totals, and test the same strict boundary.
+@@ -307,6 +326,37 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
+             pi = n - 1;
+         }
+         __syncthreads();
++        if (p.ze_gumbel) {
++            const uint64_t rpos = p.ze_pos + (uint64_t) t;
++            const uint64_t rseed = row_seed(p, t);
++            double my_sc = i < n ? (((double) (x * inv) - (double) smx) + ze_gumbel(rseed, rpos, (int) item)) : -INFINITY;
++            int my_i = i;
++            const int lane = i & 31, w = i >> 5;
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                const double osc = __shfl_xor_sync(kFullMask, my_sc, off);
++                const int oi = __shfl_xor_sync(kFullMask, my_i, off);
++                if (osc > my_sc || (osc == my_sc && oi < my_i)) { my_sc = osc; my_i = oi; }
++            }
++            __shared__ double wsc[32];
++            __shared__ int wid[32];
++            if (lane == 0) { wsc[w] = my_sc; wid[w] = my_i; }
++            __syncthreads();
++            if (w == 0) {
++                my_sc = wsc[lane];
++                my_i = wid[lane];
++#pragma unroll
++                for (int off = 16; off > 0; off >>= 1) {
++                    const double osc = __shfl_xor_sync(kFullMask, my_sc, off);
++                    const int oi = __shfl_xor_sync(kFullMask, my_i, off);
++                    if (osc > my_sc || (osc == my_sc && oi < my_i)) { my_sc = osc; my_i = oi; }
++                }
++                if (lane == 0) pi = my_i;
++            }
++            __syncthreads();
++            if (i == pi) out[t] = (int) item;
++            return;
++        }
+         const double term = i < n ? exp((double) (x * inv) - (double) smx) : 0.;
+         const int lane = i & 31, w = i >> 5;
+         double incl = term;
+@@ -328,8 +378,80 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
+             warp_incl[lane] = z;
+         }
+         __syncthreads();
++        const double total = warp_incl[31];
++        if (t < p.n_drawn && total > 0. && p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr && p.q_n > 0) {
++            __shared__ int s_qid[64];
++            __shared__ float s_qp[64];
++            __shared__ double s_pd;
++            __shared__ int s_acc, s_last;
++            const int qn = p.q_n < 64 ? p.q_n : 64;
++            const int d = p.drafts[t];
++            if (i < qn) {
++                s_qid[i] = p.q_ids[(size_t) t * p.q_n + i];
++                s_qp[i] = p.q_p[(size_t) t * p.q_n + i];
++            }
++            if (i == 0) { s_pd = 0.; s_acc = 0; s_last = -1; pi = n; }
++            __syncthreads();
++            const int id = (int) item;
++            const double pi_v = i < n ? (term / total) : 0.;
++            if (i < n && id == d) s_pd = pi_v;
++            double qi_v = 0.;
++            if (i < n) {
++                for (int j = 0; j < qn; ++j)
++                    if (s_qid[j] == id) { qi_v = (double) s_qp[j]; break; }
++            }
++            const double rv = fmax(pi_v - qi_v, 0.);
++            __syncthreads();
++            if (i == 0) {
++                double qd = 0.;
++                for (int j = 0; j < qn; ++j)
++                    if (s_qid[j] == d) { qd = (double) s_qp[j]; break; }
++                const float keep_u = philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxKeep);
++                if (qd > 0. && s_pd > 0. && (s_pd >= qd || (double) keep_u * qd < s_pd)) {
++                    out[t] = d;
++                    s_acc = 1;
++                }
++            }
++            __syncthreads();
++            if (s_acc) return;
++            double rincl = rv;
++#pragma unroll
++            for (int off = 1; off < 32; off <<= 1) {
++                const double o = __shfl_up_sync(kFullMask, rincl, off);
++                if (lane >= off) rincl = rincl + o;
++            }
++            const double rlane_excl = __shfl_up_sync(kFullMask, rincl, 1);
++            if (lane == 31) warp_incl[w] = rincl;
++            __syncthreads();
++            if (w == 0) {
++                double z = warp_incl[lane];
++#pragma unroll
++                for (int off = 1; off < 32; off <<= 1) {
++                    const double o = __shfl_up_sync(kFullMask, z, off);
++                    if (lane >= off) z = z + o;
++                }
++                warp_incl[lane] = z;
++            }
++            __syncthreads();
++            const double mass = warp_incl[31];
++            if (mass > 0.) {
++                const double rprefix = (w > 0 ? warp_incl[w - 1] : 0.) + (lane > 0 ? rlane_excl : 0.);
++                const double rthr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * mass;
++                const bool rhit = i < n && rv > 0. && rthr < rprefix + rv;
++                const unsigned rhits = __ballot_sync(kFullMask, rhit);
++                if (lane == 0 && rhits) atomicMin(&pi, w * 32 + __ffs(rhits) - 1);
++                const unsigned pos_m = __ballot_sync(kFullMask, i < n && rv > 0.);
++                if (lane == 0 && pos_m) atomicMax(&s_last, w * 32 + 31 - __clz(pos_m));
++                __syncthreads();
++                const int chosen = pi < n ? pi : (s_last >= 0 ? s_last : n - 1);
++                if (i == chosen) out[t] = (int) item;
++                return;
++            }
++            if (i == 0) pi = n - 1;
++            __syncthreads();
++        }
+         const double prefix = (w > 0 ? warp_incl[w - 1] : 0.) + (lane > 0 ? lane_excl : 0.);
+-        const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * warp_incl[31];
++        const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * total;
+         const bool hit = i < n && thr < prefix + term;
+         const unsigned hits = __ballot_sync(kFullMask, hit);
+         if (lane == 0 && hits) atomicMin(&pi, w * 32 + __ffs(hits) - 1);
+@@ -352,7 +474,7 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
+         bytes < (size_t) rows * sizeof(CompactRow) || p.greedy ||
+         !(p.temperature >= .25f && p.temperature <= 2.f) || p.think_temperature >= 0.f ||
+         p.penalty_last_n != 0 || p.row_offsets ||
+-        p.allow_mask || p.top_ids || p.n_top || p.n_drawn || p.drafts || p.q_ids || p.q_p ||
++        p.allow_mask || p.top_ids || p.n_top || (p.n_drawn > 0 && (!p.drafts || !p.q_ids || !p.q_p || p.q_n <= 0 || p.q_n > 64)) ||
+         p.xtc_prob > 0.f || p.tfs_z > 0.f || (p.typical_p > 0.f && p.typical_p < 1.f) ||
+         p.top_a > 0.f || p.dyna_low != p.dyna_high || p.smooth_factor > 0.f) return false;
+     const cudaStream_t s = (cudaStream_t) stream;
+diff --git a/src/kernels/cuda/sampler_sort.cuh b/src/kernels/cuda/sampler_sort.cuh
+index bdc9780..3866271 100644
+--- a/src/kernels/cuda/sampler_sort.cuh
++++ b/src/kernels/cuda/sampler_sort.cuh
+@@ -258,13 +258,25 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
+     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
+     __syncwarp();
+     if (lane == 0) {
+-        const float u = philox_uniform(p.seed, row_counter(p, t));
+         int pi = n_keep > 0 ? n_keep - 1 : 0;
+-        bool found = false;
+-        ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
+-            if (!found && (double) u < cum) { pi = i; found = true; }
+-            return found;
+-        });
++        if (p.ze_gumbel && n_keep > 0) {
++            const uint64_t rpos = p.ze_pos + (p.row_offsets ? (uint64_t) p.row_offsets[t] : (uint64_t) t);
++            const uint64_t rseed = row_seed(p, t);
++            double best_s = -INFINITY;
++            for (int i = 0; i < n_keep; ++i) {
++                if (ts.e2[i] > 0.0) {
++                    const double sc = ::log(ts.e2[i]) + ze_gumbel(rseed, rpos, ts.id[i]);
++                    if (sc > best_s) { best_s = sc; pi = i; }
++                }
++            }
++        } else {
++            const float u = philox_uniform(row_seed(p, t), row_counter(p, t));
++            bool found = false;
++            ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
++                if (!found && (double) u < cum) { pi = i; found = true; }
++                return found;
++            });
++        }
+         out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi])
+                                               : ts.id[pi];
+         if (qprob != nullptr && t < nq) {
+diff --git a/src/kernels/cuda/sampler_tail.cuh b/src/kernels/cuda/sampler_tail.cuh
+index 84f3c30..190c8e5 100644
+--- a/src/kernels/cuda/sampler_tail.cuh
++++ b/src/kernels/cuda/sampler_tail.cuh
+@@ -318,13 +318,25 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
+     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
+     __syncwarp();
+     if (lane == 0) {
+-        const float u = philox_uniform(p.seed, row_counter(p, t));
+-        double cum = 0.0;
+         int pi = n_keep > 0 ? n_keep - 1 : 0;
+         int pick = sel_ids[pi];
+-        for (int i = 0; i < n_keep; ++i) {
+-            cum += ex[i];
+-            if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
++        if (p.ze_gumbel && n_keep > 0) {
++            const uint64_t rpos = p.ze_pos + (p.row_offsets ? (uint64_t) p.row_offsets[t] : (uint64_t) t);
++            const uint64_t rseed = row_seed(p, t);
++            double best_s = -INFINITY;
++            for (int i = 0; i < n_keep; ++i) {
++                if (ex[i] > 0.0) {
++                    const double sc = ::log(ex[i]) + ze_gumbel(rseed, rpos, sel_ids[i]);
++                    if (sc > best_s) { best_s = sc; pi = i; pick = sel_ids[i]; }
++                }
++            }
++        } else {
++            const float u = philox_uniform(row_seed(p, t), row_counter(p, t));
++            double cum = 0.0;
++            for (int i = 0; i < n_keep; ++i) {
++                cum += ex[i];
++                if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
++            }
+         }
+         if (t < p.n_drawn && n_keep > 0) {
+             pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);
+diff --git a/src/kernels/cuda/sampler_wide.cuh b/src/kernels/cuda/sampler_wide.cuh
+index a62fb8e..32d3bfd 100644
+--- a/src/kernels/cuda/sampler_wide.cuh
++++ b/src/kernels/cuda/sampler_wide.cuh
+@@ -241,6 +241,57 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
+     }
+ }
+ 
++/// Exact Gumbel-Max selection across the wide kept prefix (0 .. n_keep - 1) for ZE coupling.
++__global__ void __launch_bounds__(1024)
++sampler_wide_ze_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
++                       const SamplerParams p, int t0, WideRow* __restrict__ st) {
++    const int t = (int) blockIdx.x, tid = (int) threadIdx.x, lane = tid & 31, w = tid >> 5;
++    WideRow& r = st[t];
++    const unsigned* kr = keys + (size_t) t * n_vocab;
++    const int* irow = ids + (size_t) t * n_vocab;
++    const float ninf = __int_as_float(0xff800000);
++    const float x0 = wide_value(kr[0]);
++    const int n = r.n_keep;
++    if (!(x0 > ninf) || n <= 0) {
++        if (tid == 0) r.pick = 0;
++        return;
++    }
++    const float inv_t = 1.0f / p.temperature;
++    const float smx = x0 * inv_t;
++    const uint64_t rpos = p.ze_pos + (p.row_offsets ? (uint64_t) p.row_offsets[t] : (uint64_t) (t0 + t));
++    const uint64_t rseed = row_seed(p, t);
++    double best_sc = -INFINITY;
++    int best_i = 0;
++    for (int i = tid; i < n; i += 1024) {
++        const float x = wide_value(kr[i]);
++        if (x > ninf) {
++            const double sc = ((double) (x * inv_t) - (double) smx) + ze_gumbel(rseed, rpos, irow[i]);
++            if (sc > best_sc || (sc == best_sc && i < best_i)) { best_sc = sc; best_i = i; }
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const double osc = __shfl_xor_sync(kFullMask, best_sc, off);
++        const int oi = __shfl_xor_sync(kFullMask, best_i, off);
++        if (osc > best_sc || (osc == best_sc && oi < best_i)) { best_sc = osc; best_i = oi; }
++    }
++    __shared__ double wsc[32];
++    __shared__ int wid[32];
++    if (lane == 0) { wsc[w] = best_sc; wid[w] = best_i; }
++    __syncthreads();
++    if (w == 0) {
++        best_sc = wsc[lane];
++        best_i = wid[lane];
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            const double osc = __shfl_xor_sync(kFullMask, best_sc, off);
++            const int oi = __shfl_xor_sync(kFullMask, best_i, off);
++            if (osc > best_sc || (osc == best_sc && oi < best_i)) { best_sc = osc; best_i = oi; }
++        }
++        if (lane == 0) r.pick = best_i;
++    }
++}
++
+ /// The picks and the query probabilities: one thread per row.
+ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
+                                         int n_rows, const double* __restrict__ e, const double* __restrict__ pre,
+@@ -504,6 +555,8 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
+         const int nq = n_query - t0 > 0 ? n_query - t0 : 0;
+         sampler_wide_search_kernel<<<grid, 32, 0, cs>>>(w.keys, w.ids, n_vocab, k, pr, 2, w.terms, w.pre,
+                                                         query != nullptr && nq > 0 ? query + t0 : nullptr, nq, w.rows);
++        if (pr.ze_gumbel && pr.n_drawn == 0)
++            sampler_wide_ze_kernel<<<(unsigned) R, 1024, 0, cs>>>(w.keys, w.ids, n_vocab, pr, t0, w.rows);
+         sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.pre, w.rows, pr, t0, out,
+                                                   qprob != nullptr ? n_query : 0, qprob);
+     }
+diff --git a/src/kernels/cuda/stq_dense.cu b/src/kernels/cuda/stq_dense.cu
+index 4274386..2699062 100644
+--- a/src/kernels/cuda/stq_dense.cu
++++ b/src/kernels/cuda/stq_dense.cu
+@@ -439,7 +439,7 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
+     float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
+     // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
+     // across buckets, one launch per matrix.
+-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
++    if (gate.rate_n == up.rate_n || (T <= 8 && ((gate.rate_n <= 42) == (up.rate_n <= 42)))) {
+         launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
+     } else {
+         launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
+@@ -469,7 +469,7 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
+     float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
+     // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
+     // across buckets, one launch per matrix.
+-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
++    if (gate.rate_n == up.rate_n || (T <= 8 && ((gate.rate_n <= 42) == (up.rate_n <= 42)))) {
+         launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
+     } else {
+         launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
+diff --git a/src/kernels/cuda/stq_dense_ws.cu b/src/kernels/cuda/stq_dense_ws.cu
+index f65b395..0693b12 100644
+--- a/src/kernels/cuda/stq_dense_ws.cu
++++ b/src/kernels/cuda/stq_dense_ws.cu
+@@ -62,7 +62,7 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
+                                           Ws4Smem<T_MAX>& sm) {
+     using LW = typename Policy::LW;
+     const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
+-    const int tok0 = (G_MAX == 2) ? 0 : (int) by * T_MAX;
++    const int tok0 = (G_MAX <= 3) ? 0 : (int) by * T_MAX;
+     const int n = Policy::rate_n(a, m);
+     const int W = n >> 1;
+     const LW lw = Policy::make(lane, n);
+@@ -193,6 +193,12 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws16_kernel(De
+     ws4_stage<2, 16, true, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
+ }
+ 
++template<class Policy>
++__global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws24_kernel(DenseRowsArgs a) {
++    alignas(16) __shared__ Ws4Smem<24> sm;
++    ws4_stage<3, 24, false, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
++}
++
+ template<class Policy>
+ __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(DenseRowsArgs a) {
+     alignas(16) __shared__ Ws4Smem<32> sm;
+@@ -218,6 +224,12 @@ struct LaunchWs16 {
+         launch_ws_grid(stq_dense_ws16_kernel<Policy>, grd, blk, blk_per_sm, st, a);
+     }
+ };
++struct LaunchWs24 {
++    template<class Policy>
++    static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
++        launch_ws_grid(stq_dense_ws24_kernel<Policy>, grd, blk, blk_per_sm, st, a);
++    }
++};
+ struct LaunchWs32 {
+     template<class Policy>
+     static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
+@@ -260,6 +272,8 @@ void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st) {
+     const dim3 blk(32 * kDecodeWarps);
+     if (a.T <= 16) {
+         dispatch_ws<LaunchWs16>(a, dim3(gx, 1u), blk, 4, st);
++    } else if (a.T <= 24) {
++        dispatch_ws<LaunchWs24>(a, dim3(gx, 1u), blk, 4, st);
+     } else {
+         const unsigned gy = a.T <= 32 ? 1u : 2u;
+         dispatch_ws<LaunchWs32>(a, dim3(gx, gy), blk, 4, st);
+diff --git a/src/kernels/cuda/stq_pair_common.cuh b/src/kernels/cuda/stq_pair_common.cuh
+index 6b480eb..a44285e 100644
+--- a/src/kernels/cuda/stq_pair_common.cuh
++++ b/src/kernels/cuda/stq_pair_common.cuh
+@@ -102,9 +102,32 @@ __device__ __forceinline__ void fold_f16_block(float (&rh0)[4], float (&rh1)[4],
+     rh1[3] = fmaf(p1b.y, s1, rh1[3]);
+ }
+ 
+-__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
++__device__ __forceinline__ uint64_t stq_l2_evict_first() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    uint64_t pol;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
++    return pol;
++#else
++    return 0ull;
++#endif
++}
++
++__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr, uint64_t pol = 0ull) {
+     const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    if (pol != 0ull) {
++        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
++                     :: "r"(smem_addr), "l"(glob_ptr), "l"(pol));
++        return;
++    }
++    uint64_t ef;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(ef));
++    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
++                 :: "r"(smem_addr), "l"(glob_ptr), "l"(ef));
++#else
++    (void) pol;
+     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
++#endif
+ }
+ 
+ __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+diff --git a/src/kernels/cuda/stq_prompt_mxfp8.cu b/src/kernels/cuda/stq_prompt_mxfp8.cu
+index 8854908..4264d7a 100644
+--- a/src/kernels/cuda/stq_prompt_mxfp8.cu
++++ b/src/kernels/cuda/stq_prompt_mxfp8.cu
+@@ -539,7 +539,9 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
+         case 52: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<52>>, grd, blk, 0, st, a); break;
+         case 54: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<54>>, grd, blk, 0, st, a); break;
+         case 56: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<56>>, grd, blk, 0, st, a); break;
++        case 58: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<58>>, grd, blk, 0, st, a); break;
+         case 60: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<60>>, grd, blk, 0, st, a); break;
++        case 62: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<62>>, grd, blk, 0, st, a); break;
+         case 64: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<64>>, grd, blk, 0, st, a); break;
+         default:
+             if (a.n <= 42) bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<DynDqPolicy<1>>, grd, blk, 0, st, a);
+diff --git a/src/kernels/cuda/window_gemm_nvfp4.cu b/src/kernels/cuda/window_gemm_nvfp4.cu
+index d152534..72de0c9 100644
+--- a/src/kernels/cuda/window_gemm_nvfp4.cu
++++ b/src/kernels/cuda/window_gemm_nvfp4.cu
+@@ -26,8 +26,9 @@ constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
+ const Kernel& nvfp4_wide(int nt) {
+     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
+                         k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
+-                        k3 = make_kernel<F, RS_W, 1, CH, ST, 3, MW_W, 1, true>(),
+-                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
++                        // 82-SM Blackwell (RTX 5090M): 64-row blocks, 2 stages, 1 tile/warp -> 2x warps/SM at 17..32 rows
++                        k3 = make_kernel<F, 64, 1, CH, 2, 3, 1, 1, true>(),
++                        k4 = make_kernel<F, 64, 1, CH, 2, 4, 1, 1, true>(),
+                         k6 = make_kernel<F, RS_W, 1, CH, ST, 3, MW_W, 2, true>(),
+                         k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
+     return nt > 6 ? k8 : nt > 4 ? k6 : nt > 3 ? k4 : nt > 2 ? k3 : nt > 1 ? k2 : k1;
+diff --git a/src/models/museglimmer/batch_draft.cpp b/src/models/museglimmer/batch_draft.cpp
+index f25ee25..5cb141e 100644
+--- a/src/models/museglimmer/batch_draft.cpp
++++ b/src/models/museglimmer/batch_draft.cpp
+@@ -7,6 +7,8 @@
+ #include "models/museglimmer/drafter.hpp"
+ #include "models/museglimmer/session_internal.hpp"
+ 
++#include <cstdlib>
++
+ namespace basalt::models::museglimmer {
+ 
+ // A pass of S blocks (tokens `tok`, positions `bpos`, R rows in all) through the embedding and the drafter's layers into the
+@@ -40,17 +42,45 @@ void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
+     wg::gemm(cs, packed, rows, sh.ws, s);
+ }
+ 
++namespace {
++int glimmer_tree_nodes(int B) {
++    static const int env = [] {
++        const char* v = std::getenv("BASALT_GLIMMER_TREE_NODES");
++        return v && *v ? std::clamp(std::atoi(v), 2, kTreeNodes) : 0;
++    }();
++    return env > 0 ? env : std::min(B, kTreeNodes);
++}
++bk::ZeTreeParams make_ze_tree_params(const bk::SamplerParams& sp, int64_t pos) {
++    static const float ze_beta = [] {
++        const char* v = std::getenv("BASALT_GLIMMER_ZE_BETA");
++        return v && *v ? std::strtof(v, nullptr) : 0.65f;
++    }();
++    bk::ZeTreeParams ze{};
++    if (sp.ze_gumbel && !sp.greedy && sp.temperature > 0.f) {
++        ze.seed = sp.seed;
++        ze.pos = (uint64_t) pos;
++        ze.temperature = sp.temperature;
++        ze.beta = std::min(1.0f, ze_beta * sp.temperature);
++        ze.top_p = sp.top_p;
++        ze.min_p = sp.min_p;
++        ze.top_k = sp.top_k;
++    }
++    return ze;
++}
++}  // namespace
++
+ // A single block's best-first tree over the head's rows 0 .. B - 2 (`tok`: the block's tokens, `anchor`: its first).
+-void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s) {
++void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, const bk::ZeTreeParams* ze_dev, cudaStream_t s) {
+     const DraftWeights& w = m_.drafter();
+     const DraftScratch& d = sh_->draft;
+     bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+     bk::candidate_tree(d.lp, bk::kLogprobStride, w.g.top_k, d.sel, w.pred, w.succ, w.g.rank, anchor, B - 1,
+-                       std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
++                       glimmer_tree_nodes(B), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs,
++                       bk::ZeTreeParams{}, ze_dev);
+ }
+ 
+-// A lone session's block. Its tokens and positions go to the card in one copy and its kernels read them there, so while the
+-// rings hold the block's whole window the pass replays from a graph; else their lowest position is an argument of a direct one.
++// A lone session's block. Its tokens, positions, and ZE params go to the card before graph replay so block_graph_
++// stays captured once and replays with dynamic per-step Stanford ZE Gumbel-Max conditioning.
+ void Session::draft_solo(int32_t anchor, int64_t pos, int B) {
+     const DraftWeights& w = m_.drafter();
+     const DraftScratch& d = sh_->draft;
+@@ -59,6 +89,8 @@ void Session::draft_solo(int32_t anchor, int64_t pos, int B) {
+     std::fill(ds.blk_h + 1, ds.blk_h + B, w.g.mask_id);
+     fill_positions(ds.blk_h + B, B, pos);
+     cudaMemcpyAsync(ds.blk, ds.blk_h, (size_t) B * 4 * 4, cudaMemcpyHostToDevice, stream_);
++    *ds.ze_h = make_ze_tree_params(sampling_, pos);
++    cudaMemcpyAsync(ds.ze_d, ds.ze_h, sizeof(bk::ZeTreeParams), cudaMemcpyHostToDevice, stream_);
+     const int32_t *tok = ds.blk, *bpos = ds.blk + B;
+     const bool dev = can_graph_draft(ds.from, pos, w.g.window);
+     const auto pass = [&] {
+@@ -70,7 +102,7 @@ void Session::draft_solo(int32_t anchor, int64_t pos, int B) {
+             wg::norm_pack(d.x + g_.n_embd, w.norm, w.g.eps, g_.n_embd, B - 1, d.act, nullptr, stream_);
+             draft_head(d.act, B - 1, stream_);
+         }
+-        draft_tree(ds, tok, tok, B, stream_);
++        draft_tree(ds, tok, tok, B, ds.ze_d, stream_);
+     };
+     if (dev) run_solo(block_graph_, d, B, B - 1, pass);
+     else pass();
+@@ -180,17 +212,30 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors,
+         }
+         for (size_t a = combine ? 0 : a0; a < end; ++a) {
+             const Block& b = act[a];
+-            DraftState& ds = *ss[b.slot]->ds_;
++            const Session& xs = *ss[b.slot];
++            DraftState& ds = *xs.ds_;
+             if (tree) {   // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
+-                draft_tree(ds, d.tok, ds.anchor, B, s);
++                *ds.ze_h = make_ze_tree_params(xs.sampling_, pos[b.slot]);
++                cudaMemcpyAsync(ds.ze_d, ds.ze_h, sizeof(bk::ZeTreeParams), cudaMemcpyHostToDevice, s);
++                draft_tree(ds, d.tok, ds.anchor, B, ds.ze_d, s);
+                 continue;
+             }
+             const int row = b.row - base;
+             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
+             bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
+                              d.lp_scratch, s, m_.head().rows);
++            bk::CandidateDraw cd{};
++            if (xs.sampling_.ze_gumbel && !xs.sampling_.greedy && xs.sampling_.temperature > 0.f) {
++                cd.temperature = xs.sampling_.temperature;
++                cd.seed = xs.sampling_.seed;
++                cd.pos0 = pos[b.slot];
++                cd.ze_gumbel = 1;
++                cd.top_k = xs.sampling_.top_k;
++                cd.top_p = xs.sampling_.top_p;
++                cd.min_p = xs.sampling_.min_p;
++            }
+             bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
+-                               ds.anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
++                               ds.anchor, b.drafts, ds.ids, ds.conf, cd, s, nullptr, nullptr, d.pairs);
+             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
+             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
+         }
+@@ -201,9 +246,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors,
+     for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);
+     std::string err;
+     if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
++    const int tree_pend = glimmer_tree_nodes(B) - 1;
+     for (const Block& b : act) {
+         DraftState& ds = *ss[b.slot]->ds_;
+-        ds.pending = b.drafts;
++        ds.pending = tree ? tree_pend : b.drafts;
+         ds.tree_ready = tree;
+     }
+     return {};
+diff --git a/src/models/museglimmer/drafter.hpp b/src/models/museglimmer/drafter.hpp
+index 50772de..557728b 100644
+--- a/src/models/museglimmer/drafter.hpp
++++ b/src/models/museglimmer/drafter.hpp
+@@ -100,6 +100,8 @@ struct DraftState {
+     kernels::DraftTree* tree = nullptr;
+     kernels::DraftTree* tree_h = nullptr;
+     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
++    kernels::ZeTreeParams* ze_d = nullptr;   ///< device: per-step Stanford ZE params (CUDA-Graph-native)
++    kernels::ZeTreeParams* ze_h = nullptr;   ///< pinned staging for ze_d
+     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
+     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
+ 
+diff --git a/src/models/museglimmer/model.hpp b/src/models/museglimmer/model.hpp
+index 3e3910e..fc5e0f4 100644
+--- a/src/models/museglimmer/model.hpp
++++ b/src/models/museglimmer/model.hpp
+@@ -19,6 +19,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -44,9 +45,13 @@ constexpr int kLookupRows = kBatchRows;
+ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
+     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
+         return kRows;
+-    const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
++    static const bool no_l64 = [] { const char* v = std::getenv("BASALT_GLIMMER_NO_LOOKUP64"); return v && *v && std::atoi(v) != 0; }();
++    static const int stq_vr = [] { const char* v = std::getenv("BASALT_GLIMMER_STQ_VERIFY_ROWS"); return v && *v ? std::atoi(v) : 0; }();
++    const bool ok_sess = req.sessions <= 1 || !no_l64;
++    const bool lone = ok_sess && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
+     if (!lone || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
+-    return pack.has_stq ? 2 * kRows : kLookupRows;
++    if (pack.has_stq) return stq_vr >= kLookupRows ? kLookupRows : (stq_vr == kRows ? kRows : 2 * kRows);
++    return kLookupRows;
+ }
+ 
+ /// The next neural block already needs its pages. Before reserving them, take the widest proposal within
+diff --git a/src/models/museglimmer/session.cpp b/src/models/museglimmer/session.cpp
+index 8d9cd72..65fd6f8 100644
+--- a/src/models/museglimmer/session.cpp
++++ b/src/models/museglimmer/session.cpp
+@@ -62,7 +62,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
+         s.gu = f(2 * R * g.n_ff);
+         s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
+     }
+-    s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
++    s.tree = (int32_t*) a((size_t) kTreeNodes * (kTreeSlots + 1) * 4);
+     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
+     if (drafts) lay_draft(s.draft, g, R, B, a, battn);
+     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
+@@ -102,10 +102,11 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int
+     ds->cells = draft_ring_cells(d);
+     ds->anchor = (int32_t*) a(4);
+     ds->blk = (int32_t*) a(4 * kRows * 4);
+-    ds->ids = (int32_t*) a(kRows * 4);
+-    ds->conf = (float*) a(kRows * 4);
++    ds->ids = (int32_t*) a(kTreeNodes * 4);
++    ds->conf = (float*) a(kTreeNodes * 4);
+     ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
+     ds->tree_scale = (float*) a(2 * kTreeNodes * 4);
++    ds->ze_d = (bk::ZeTreeParams*) a(sizeof(bk::ZeTreeParams));
+ }
+ 
+ }  // namespace
+@@ -317,9 +318,10 @@ bool Session::init(std::string& err) {
+     }
+     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
+         pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
+-        for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
++        for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kTreeNodes * 4}, {(void**) &ds_->conf_h, kTreeNodes * 4},
+                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
+-                            {(void**) &ds_->blk_h, 4 * kRows * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
++                            {(void**) &ds_->blk_h, 4 * kRows * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)},
++                            {(void**) &ds_->ze_h, sizeof(bk::ZeTreeParams)}}) {
+             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
+             else if (ok) pinned_.push_back(*p);
+         }
+@@ -334,7 +336,7 @@ bool Session::init(std::string& err) {
+     else if (ok) pinned_.push_back(pick_h_);
+     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 3 * kBatchRows * 4) != cudaSuccess) ok = false;
+     else if (ok) pinned_.push_back(io_h_);
+-    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
++    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
+     else if (ok && ds_) pinned_.push_back(tree_h_);
+     for (cudaEvent_t& e : stage_ev_)
+         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+diff --git a/src/models/museglimmer/session_decode.cpp b/src/models/museglimmer/session_decode.cpp
+index 2da844f..bbab8bb 100644
+--- a/src/models/museglimmer/session_decode.cpp
++++ b/src/models/museglimmer/session_decode.cpp
+@@ -2,6 +2,9 @@
+ // calls on a window's rows.
+ #include "models/museglimmer/session_internal.hpp"
+ 
++#include <cstdlib>
++#include <random>
++
+ namespace basalt::models::museglimmer {
+ 
+ model::Result Session::decode_window(const model::DecodeRequest& r) {
+@@ -68,7 +71,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
+     const int64_t V = g_.n_vocab;
+     int32_t pos[kTreeNodes];
+     int32_t* tab = tree_h_;
+-    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
++    int32_t* depth = tree_h_ + (size_t) kTreeNodes * kTreeSlots;
+     for (int t = 0; t < N; ++t) {
+         depth[t] = dep[t];
+         pos[t] = (int32_t) (r.pos + dep[t]);
+@@ -82,7 +85,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
+         return true;
+     }
+     head_rows_ = N;
+-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
++    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kTreeNodes * kTreeSlots);
+     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+         res = {model::Status::Error, "museglimmer: the pick failed"};
+         return true;
+@@ -149,9 +152,9 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+         return false;
+     }
+     const int head = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
+-    if (head > m_.verify_rows()) {
+-        err = "window head rows (" + std::to_string(head) + ") exceed session capacity (" +
+-              std::to_string(m_.verify_rows()) + ")";
++    if (head > kRows) {
++        err = "window head rows (" + std::to_string(head) + ") exceed batch slot capacity (" +
++              std::to_string(kRows) + ")";
+         return false;
+     }
+     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
+@@ -314,14 +317,34 @@ bool Session::batch_draw_together(const model::BatchView& v) {
+             all_greedy = false;
+     }
+     if (all_greedy) return true;
++    static const bool ze_on = [] {
++        const char* v = std::getenv("BASALT_GLIMMER_ZE");
++        return !v || !*v || std::atoi(v) != 0;
++    }();
+     for (int i = 0; i < v.n; ++i) {
+         const auto& r = v.reqs[i];
+         const auto& sg = v.w.segs[(size_t) i];
+         const auto* sp = r.sampling;
+         if (!sp || !bk::sampler_rows_batchable(*sp)) return false;
++        auto& slot = *static_cast<Session*>(v.ss[i]);
++        uint64_t use_seed = sp->seed;
++        const bool use_ze = ze_on && slot.ds_ != nullptr;
++        if (use_ze && use_seed == 0) {
++            if (slot.ze_salt_ == 0 || r.pos <= 1) {
++                std::random_device rd;
++                slot.ze_salt_ = ((uint64_t) rd() << 32) ^ (uint64_t) rd() ^ 0x9e3779b97f4a7c15ULL;
++                if (slot.ze_salt_ == 0) slot.ze_salt_ = 1;
++            }
++            use_seed = slot.ze_salt_;
++        }
+         for (int j = 0; j < sg.rows; ++j) {
+             bk::SamplerParams rp = *sp;
+             rp.counter = sp->counter + (uint64_t) j;
++            if (use_ze) {
++                rp.seed = use_seed;
++                rp.ze_gumbel = 1;
++                rp.ze_pos = (uint64_t) (r.pos + j);
++            }
+             sh_->batch_row_p[sg.row0 + j] = rp;
+         }
+     }
+@@ -348,7 +371,7 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
+     for (int i = 0; i < v.n; ++i) {
+         auto& slot = *static_cast<Session*>(v.ss[i]);
+         slot.history_len_ = 0;
+-        slot.sampling_ = v.reqs[i].sampling ? *v.reqs[i].sampling : greedy;
++        slot.sampling_ = sh_->batch_draw_sampled ? sh_->batch_row_p[v.w.segs[(size_t) i].row0] : (v.reqs[i].sampling ? *v.reqs[i].sampling : greedy);
+         slot.sampling_.logit_bias = nullptr;
+         picks[i] = pick_h_ + v.w.segs[(size_t) i].row0;
+     }
+@@ -365,7 +388,9 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
+     std::string e;
+     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
+     int32_t t = 0;
+-    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
++    bk::SamplerParams sp = sampling_;
++    if (sp.ze_gumbel) sp.ze_pos += (uint64_t) row;
++    if (!draws_.redraw(head_rows(), row, sp, allow_mask, bias, false, pick_, &t, e))
+         return {model::Status::Error, "museglimmer: " + e};
+     token = t;
+     return {};
+diff --git a/src/models/museglimmer/session_forward.cpp b/src/models/museglimmer/session_forward.cpp
+index d9608f0..34a519e 100644
+--- a/src/models/museglimmer/session_forward.cpp
++++ b/src/models/museglimmer/session_forward.cpp
+@@ -6,6 +6,9 @@
+ #include "basalt/kernels/dense_ops.hpp"
+ #include "basalt/kernels/elementwise.hpp"
+ 
++#include <cstdlib>
++#include <random>
++
+ namespace basalt::models::museglimmer {
+ 
+ void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+@@ -35,7 +38,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
+                       bool tree, int64_t remaining) {
+     stage(tokens, rows, pos0, positions);
+     if (tree)
+-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
++        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+     int64_t min_pos = pos0;
+     if (positions)
+         for (int i = 0; i < rows; ++i) min_pos = std::min<int64_t>(min_pos, positions[i]);
+@@ -464,6 +467,22 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
+         }
+         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+     }
++    static const bool ze_on = [] {
++        const char* v = std::getenv("BASALT_GLIMMER_ZE");
++        return !v || !*v || std::atoi(v) != 0;
++    }();
++    if (ze_on && ds_ && !sp.greedy && sp.temperature > 0.f && sp.n_drawn == 0) {
++        if (sp.seed == 0) {
++            if (ze_salt_ == 0 || r.pos <= 1) {
++                std::random_device rd;
++                ze_salt_ = ((uint64_t) rd() << 32) ^ (uint64_t) rd() ^ 0x9e3779b97f4a7c15ULL;
++                if (ze_salt_ == 0) ze_salt_ = 1;
++            }
++            sp.seed = ze_salt_;
++        }
++        sp.ze_gumbel = 1;
++        sp.ze_pos = (uint64_t) (r.pos + t0);
++    }
+     sampling_ = sp;
+     sp.row_offsets = offsets;
+     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+diff --git a/src/models/museglimmer/session_internal.hpp b/src/models/museglimmer/session_internal.hpp
+index 76bb4a2..c6c1d2f 100644
+--- a/src/models/museglimmer/session_internal.hpp
++++ b/src/models/museglimmer/session_internal.hpp
+@@ -8,6 +8,7 @@
+ // (docs/architecture/batching.md) is the same forward over several sessions' rows, each segment's attention reading and
+ // writing its own session's caches.
+ #pragma once
++#include <cstdlib>
+ 
+ #include "basalt/adapter/apply.hpp"
+ #include "basalt/core/conversation_cache.hpp"
+@@ -225,8 +226,13 @@ public:
+     model::Result set_history(const int32_t* tokens, int64_t n) override;
+     int max_verify_window() const override { return kRows; }
+     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
+-    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+-    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
++    int max_window() const override {
++        if (!m_.has_drafter()) return 1;
++        static const int tn = [] { const char* v = std::getenv("BASALT_GLIMMER_TREE_NODES"); return v && *v ? std::clamp(std::atoi(v), kRows, kTreeNodes) : kRows; }();
++        const int cap = (m_.verify_rows() >= tn && !m_.cut().split()) ? tn : kRows;
++        return m_.flags().spec == kRows ? cap : std::clamp(m_.flags().spec, 1, cap);
++    }
++    int max_lookup_window() const override { return max_window() >= kRows ? m_.verify_rows() : max_window(); }
+     // A short series can displace a longer exact copy or a full block of neural drafts.
+     bool full_series_only() const override { return m_.cut().split(); }
+     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
+@@ -333,7 +339,10 @@ private:
+     void draft_reset(int64_t pos);
+     // A lone session's drafter passes replay from CUDA graphs: no other session's stream runs on the scratch they keep. A split's
+     // passes are launched direct (its head's rows may lie in a plane of the prompt path).
+-    bool graphs_drafts() const { return alone() && !m_.cut().split(); }
++    bool graphs_drafts() const {
++        static const bool no_mg = [] { const char* v = std::getenv("BASALT_GLIMMER_NO_MULTI_GRAPH"); return v && *v && std::atoi(v) != 0; }();
++        return (alone() || !no_mg) && !m_.cut().split();
++    }
+     // drafter.cpp: a pass of `rows` rows (`n` through the head) on the scratch `d` from `gr`; `body` launches it, its position
+     // read on the card
+     void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
+@@ -366,7 +375,7 @@ private:
+     void draft_layers(const int32_t* tok, const int32_t* bpos, const spec::dflash2::Seg* seg, int S, const int* r0, int R,
+                       cudaStream_t s);
+     void draft_head(const void* packed, int rows, cudaStream_t s);
+-    void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s);
++    void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, const bk::ZeTreeParams* ze_dev, cudaStream_t s);
+     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
+     void batch_commit(const model::BatchView& v, float* dacc = nullptr, void* dact = nullptr, float* dk = nullptr,
+                       float* dv = nullptr, int32_t* cpos = nullptr, const int32_t* io = nullptr,
+@@ -415,6 +424,7 @@ private:
+     int adapter_ = adapter::Bank::kBase;     // the conversation's (set_adapter)
+     bool adapted_ = false;                   // the rows staged last have adapters
+     bk::SamplerParams sampling_;
++    uint64_t ze_salt_ = 0;
+     int head_rows_ = 0;
+     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+     SoloGraph block_graph_;                  // draft_solo's
+diff --git a/src/models/museglimmer/split_forward.cpp b/src/models/museglimmer/split_forward.cpp
+index feb17aa..2c0c91f 100644
+--- a/src/models/museglimmer/split_forward.cpp
++++ b/src/models/museglimmer/split_forward.cpp
+@@ -322,7 +322,7 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
+         }
+         if (!tree) continue;
+         // a tree window: each later card's layers read their own copy of the key tables and depths
+-        const auto t = cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
++        const auto t = cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
+         if (t != cudaSuccess) {
+             err = std::string("split tree copy: ") + cudaGetErrorString(t);
+             return false;

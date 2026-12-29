@@ -1,0 +1,72 @@
+{
+  "url": "http://127.0.0.1:8032",
+  "model": "muse-glimmer-1.5-30b-stq350",
+  "checks": {
+    "math_7_2026_mod_100": {
+      "pass": true,
+      "snippet": "49\n\nProof: $7^2=49$ and $7^4=49^2=2401\\equiv 1\\pmod{100}$. Since $2026=4\\cdot 506+2$,\n$$7^{2026}=(7^4)^{506}\\cdot 7^2 \\equiv 1^{506}\\cdot 49 \\equiv 49 \\pmod{100}.$$"
+    },
+    "code_lis_exec": {
+      "pass": true,
+      "stdout": "ALL_4_TESTS_OK",
+      "stderr": ""
+    },
+    "german_logic": {
+      "pass": true,
+      "cjk_leaks": 0,
+      "snippet": "Anna ist eine Schurkin und Ben ist ein Ritter."
+    },
+    "german_clean": {
+      "pass": true,
+      "cjk_leaks": 0,
+      "snippet": "Ein B-Baum speichert alle Daten in einer balancierten, auf der Festplatte paginierten Baumstruktur, die Lesezugriffe auf wenige, gezielte Seitenzugriffe reduziert. Ein LSM-Baum puffert Schreibzugriffe zun\u00e4chst im Speicher und schreibt sie a"
+    },
+    "tool_positive": {
+      "pass": true,
+      "tool_calls": [
+        {
+          "id": "call_b85819bd4f06435fb89668f2",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Berlin\"}"
+          }
+        }
+      ]
+    },
+    "tool_negative": {
+      "pass": true,
+      "spurious_calls": 0,
+      "content": "391"
+    },
+    "vision_shapes": {
+      "pass": true,
+      "snippet": "The image contains three geometric shapes:\n\n1.  **Circle** - **Red** - on the **left**\n2.  **Square** - **Blue** - on the **right**\n3.  **Triangle** - **Green** - on the **bottom**"
+    },
+    "vision_ocr": {
+      "pass": true,
+      "snippet": "ORDER: MG-7419\nTOTAL: $284.50\nSTATUS: APPROVED"
+    },
+    "needle_65536": {
+      "pass": true,
+      "prompt_tokens": 98434,
+      "elapsed_s": 40.46,
+      "expected": "GLIMMER-482900",
+      "got": "GLIMMER-482900"
+    },
+    "needle_131072": {
+      "pass": true,
+      "prompt_tokens": 196665,
+      "elapsed_s": 101.76,
+      "expected": "GLIMMER-483037",
+      "got": "GLIMMER-483037"
+    },
+    "needle_262144": {
+      "pass": true,
+      "prompt_tokens": 393137,
+      "elapsed_s": 288.7,
+      "expected": "GLIMMER-483174",
+      "got": "GLIMMER-483174"
+    }
+  }
+}
